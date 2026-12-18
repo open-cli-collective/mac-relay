@@ -1,13 +1,14 @@
 #!/bin/bash
 # Runs inside the disposable guest, before receiving any runner configuration.
 set -euo pipefail
-export PATH="/opt/homebrew/bin:$PATH"
+export PATH="/opt/homebrew/bin:/sbin:/usr/sbin:$PATH"
 test "$(uname -m)" = arm64
 test "$(sw_vers -productVersion | cut -d. -f1)" = 15
 xcrun --find clang
 # The base image has well-known credentials. Disable remote login and block
 # connections to local networks, allowing DHCP and the guest's DNS resolvers.
-sudo -n systemsetup -setremotelogin off -f || true
+sudo -n /bin/launchctl disable system/com.openssh.sshd
+sudo -n /bin/launchctl bootout system/com.openssh.sshd || true
 {
   echo 'set skip on lo0'
   echo 'block drop in all'

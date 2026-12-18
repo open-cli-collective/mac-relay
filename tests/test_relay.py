@@ -26,9 +26,9 @@ class Controller(unittest.TestCase):
     @patch.object(relay, "api")
     def test_heartbeat_only_while_idle(self, api, publish, report):
         api.side_effect = [dict(status="offline", busy=False), dict(status="online", busy=False),
-                           dict(status="online", busy=True)]
+                           dict(status="online", busy=True), dict(status="online", busy=False)]
         listener = Mock(returncode=0)
-        listener.poll.side_effect = [None, None, None, 0]
+        listener.poll.side_effect = [None, None, None, None, 0]
         relay.serve(REPO, 42, listener)
         values = [call.args[1] for call in publish.call_args_list]
         self.assertEqual(len(values), 2)

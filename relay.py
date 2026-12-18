@@ -2,7 +2,6 @@
 import argparse
 import fcntl
 import json
-import os
 from pathlib import Path
 import signal
 import subprocess as sp
@@ -87,9 +86,10 @@ def boot(vm):
 def serve(repo, runner_id, listener):
     endpoint = f"orgs/{repo.split('/')[0]}/actions/runners/{runner_id}"
     advertised = False
+    assigned = False
     next_update = 0
     deadline = None
-    started = time.monotonic()
+    last_online = time.monotonic()
     while listener.poll() is None:
         if stopping and deadline is None:
             deadline = time.monotonic() + 100
@@ -98,9 +98,13 @@ def serve(repo, runner_id, listener):
             runner = api(endpoint)
             online = runner["status"] == "online"
             busy = runner["busy"]
-            if not online and time.monotonic() - started > 180 and not busy:
+            if online:
+                last_online = time.monotonic()
+            elif time.monotonic() - last_online > 180 and not busy:
                 raise RuntimeError("Runner lost connection")
-            if online and not busy and not stopping:
+            # A one-job runner can briefly show idle again during deregistration.
+            assigned = assigned or busy
+            if online and not assigned and not stopping:
                 if time.monotonic() >= next_update:
                     publish(repo, int(time.time()))
                     advertised = True
@@ -136,8 +140,8 @@ def cycle(repo, group, branch):
         if stopping:
             return
         report("Preparing macOS tools")
-        command("tart", "exec", "-i", vm, "/bin/bash", "-s",
-                data=(HERE / "guest.sh").read_bytes(), timeout=600)
+        command("tart", "exec", vm, "/bin/bash", "-c",
+                (HERE / "guest.sh").read_text(), timeout=600)
         if stopping:
             return
         check_group(repo, group, branch)

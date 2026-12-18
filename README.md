@@ -8,12 +8,12 @@ Release signing stays on GitHub. No local Linux workers are involved.
 
 Use an Apple Silicon host with Swift 6, Command Line Tools, Homebrew and the
 GitHub CLI. Budget 6 cores, 12 GiB RAM, and space for a macOS image and a build.
-Review the base image and its license before use. The tag below tracks the
-latest Sequoia base. For repeatable installations, pin a reviewed digest.
+Review the base image and its license before use. The sample pins the macOS 15.7.7 image used for the pilot. Refresh the
+image and runner checksum as upstream security updates become available.
 
 ```sh
 brew install openai/tools/tart
-tart clone ghcr.io/cirruslabs/macos-sequoia-base:latest mac-relay-base
+tart clone ghcr.io/cirruslabs/macos-sequoia-base@sha256:9221c8e58f8c16d20571fd17ea6ede7655cfb0256a9a5efc947bf81280949738 mac-relay-base
 gh auth status
 ./build.sh
 open ".build/Mac Relay.app"
