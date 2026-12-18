@@ -1,0 +1,32 @@
+name: Select macOS builder
+on:
+  workflow_call:
+    inputs:
+      heartbeat:
+        type: string
+        required: true
+    outputs:
+      runner:
+        description: macOS 15 runner label
+        value: ${{ jobs.route.outputs.runner }}
+permissions: {}
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      runner: ${{ steps.select.outputs.runner }}
+    steps:
+      - id: select
+        env:
+          HEARTBEAT: ${{ inputs.heartbeat }}
+          TRUSTED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          label=macos-15
+          now=$(date +%s)
+          if [[ $TRUSTED == true && $HEARTBEAT =~ ^[0-9]{10}$ ]] &&
+             (( 10#$HEARTBEAT <= now && now - 10#$HEARTBEAT < 90 )); then
+            label=mac-relay-sequoia
+          fi
+          echo "runner=$label" >> "$GITHUB_OUTPUT"
+          echo "Selected $label"
