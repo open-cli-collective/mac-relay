@@ -1,0 +1,28 @@
+#!/bin/bash
+# Runs inside the disposable guest, before receiving any runner configuration.
+set -euo pipefail
+export PATH="/opt/homebrew/bin:$PATH"
+test "$(uname -m)" = arm64
+test "$(sw_vers -productVersion | cut -d. -f1)" = 15
+xcrun --find clang
+# The base image has well-known credentials. Disable remote login and block
+# connections to local networks, allowing DHCP and the guest's DNS resolvers.
+sudo -n systemsetup -setremotelogin off -f || true
+{
+  echo 'set skip on lo0'
+  echo 'block drop in all'
+  echo 'pass out inet all keep state'
+  echo 'block drop out quick inet6 all'
+  echo 'pass out quick proto udp from any port 68 to any port 67'
+  echo 'pass in quick proto udp from any port 67 to any port 68'
+  scutil --dns | awk '/nameserver\[[0-9]+\] : [0-9.]+$/ {print "pass out quick inet proto { tcp udp } to " $3 " port 53"}' | sort -u
+  echo 'block drop out quick inet to { 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 }'
+} | sudo -n pfctl -f -
+sudo -n pfctl -E
+mkdir -p "$HOME/relay"
+cd "$HOME/relay"
+archive=actions-runner-osx-arm64-2.339.1.tar.gz
+curl -fsSL --retry 3 "https://github.com/actions/runner/releases/download/v2.339.1/$archive" -o "$archive"
+echo "7858ee3f0b31047857e4d2a5ab1858ac57dc585152033cc3c806434376826962  $archive" | shasum -a 256 -c -
+tar -xzf "$archive"
+./bin/Runner.Listener --version

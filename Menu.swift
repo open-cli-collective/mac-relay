@@ -1,0 +1,119 @@
+import AppKit
+
+@MainActor
+final class RelayMenu: NSObject, NSApplicationDelegate {
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let status = NSMenuItem(title: "Paused", action: nil, keyEquivalent: "")
+    private let toggle = NSMenuItem(title: "Enable runner", action: #selector(change), keyEquivalent: "")
+    private let folder = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Mac Relay")
+    private var log: URL { folder.appendingPathComponent("relay.log") }
+    private var worker: Process?
+    private var pausing = false
+    private var quitting = false
+    private var activity: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Mac Relay  ·  Retune", action: nil, keyEquivalent: "")
+        menu.addItem(status)
+        menu.addItem(.separator())
+        menu.addItem(toggle)
+        menu.addItem(withTitle: "View Actions", action: #selector(actions), keyEquivalent: "")
+        menu.addItem(withTitle: "Open log", action: #selector(openLog), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Mac Relay", action: #selector(quit), keyEquivalent: "q")
+        menu.autoenablesItems = false
+        for entry in menu.items {
+            entry.target = self
+            entry.isEnabled = entry.action != nil
+        }
+        item.menu = menu
+        show("Paused")
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            Task { @MainActor in self.refresh() }
+        }
+    }
+
+    private func show(_ text: String) {
+        status.title = text
+        item.button?.toolTip = "Mac Relay · " + text
+        let building = text.hasPrefix("Building") || text.hasPrefix("Finishing")
+        let symbol = building ? "hammer.fill" : (worker == nil ? "pause.circle" : "desktopcomputer")
+        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Mac Relay")
+        if building && activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled],
+                                                            reason: "Running macOS CI")
+        } else if !building, let token = activity {
+            ProcessInfo.processInfo.endActivity(token)
+            activity = nil
+        }
+    }
+
+    private func refresh() {
+        guard let process = worker else { return }
+        if !process.isRunning {
+            worker = nil
+            pausing = false
+            toggle.title = "Enable runner"
+            toggle.isEnabled = true
+            show(process.terminationStatus == 0 ? "Paused" : "Runner stopped · open log")
+            if quitting { NSApp.terminate(nil) }
+        } else if let text = try? String(contentsOf: folder.appendingPathComponent("status"), encoding: .utf8) {
+            show(text)
+        }
+    }
+
+    @objc private func change() {
+        if let process = worker {
+            guard !pausing else { return }
+            pausing = true
+            toggle.title = "Pausing…"
+            toggle.isEnabled = false
+            if process.isRunning { process.terminate() }
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try "Starting…".write(to: folder.appendingPathComponent("status"), atomically: true, encoding: .utf8)
+            try Data().write(to: log)
+            let output = try FileHandle(forWritingTo: log)
+            defer { try? output.close() }
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = [Bundle.main.resourceURL!.appendingPathComponent("relay.py").path]
+            var environment = ProcessInfo.processInfo.environment
+            environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            process.environment = environment
+            process.standardOutput = output
+            process.standardError = output
+            try process.run()
+            worker = process
+            toggle.title = "Finish job and pause"
+            refresh()
+        } catch {
+            show("Could not start runner")
+            NSAlert(error: error).runModal()
+        }
+    }
+
+    @objc private func actions() {
+        NSWorkspace.shared.open(URL(string: "https://github.com/open-cli-collective/Retune/actions")!)
+    }
+
+    @objc private func openLog() {
+        NSWorkspace.shared.open(log)
+    }
+
+    @objc private func quit() {
+        guard worker != nil else { NSApp.terminate(nil); return }
+        quitting = true
+        change()
+    }
+}
+
+let app = NSApplication.shared
+let delegate = RelayMenu()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
