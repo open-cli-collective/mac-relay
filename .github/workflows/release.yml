@@ -16,6 +16,8 @@ jobs:
 
   sign-and-publish:
     needs: build
+    outputs:
+      checksum: ${{ steps.package.outputs.checksum }}
     runs-on: macos-15
     timeout-minutes: 45
     environment: release
@@ -75,7 +77,10 @@ jobs:
           xcrun stapler validate "$app"
           spctl --assess --type execute "$app"
       - name: Package and verify the signed ZIP
-        run: bash package.sh
+        id: package
+        run: |
+          bash package.sh
+          echo "checksum=$(cut -d ' ' -f1 ".build/dist/Mac-Relay-${GITHUB_REF_NAME#v}-macos-arm64.zip.sha256")" >> "$GITHUB_OUTPUT"
       - name: Publish only the arm64 ZIP and checksum
         env:
           GH_TOKEN: ${{ github.token }}
@@ -85,3 +90,39 @@ jobs:
           notes="Apple Silicon only. Signed with the organization certificate. Not notarized by Apple."
           if [[ "$NOTARIZE" == true ]]; then notes="Apple Silicon only. Developer ID signed and notarized by Apple."; fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --notes "$notes" "$file" "$file.sha256"
+
+  homebrew:
+    needs: sign-and-publish
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Verify the published archive and render the cask
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTARIZE: ${{ vars.MAC_RELAY_NOTARIZE }}
+          EXPECTED: ${{ needs.sign-and-publish.outputs.checksum }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          file="Mac-Relay-$version-macos-arm64.zip"
+          gh release download "$GITHUB_REF_NAME" -p "$file" -p "$file.sha256"
+          [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          test "$(sha256sum "$file")" = "$EXPECTED  $file"
+          test "$(cat "$file.sha256")" = "$EXPECTED  $file"
+          sed -e "s/__VERSION__/$version/g" -e "s/__SHA256__/$EXPECTED/g" \
+            packaging/mac-relay.rb.template > mac-relay.rb
+          if [[ "$NOTARIZE" == true ]]; then
+            sed -i '/^  postflight_steps do$/,/^  end$/d; /Mac Relay is self-signed/d' mac-relay.rb
+          fi
+          ruby -c mac-relay.rb
+      - name: Publish the Mac Relay cask
+        uses: open-cli-collective/.github/actions/homebrew-alias@74d24fcd862d7b9cbe8f6fdda31db6a833e3d706
+        with:
+          canonical-cask-file: mac-relay.rb
+          canonical-token: mac-relay
+          alias-tokens: ""
+          tap-repo: open-cli-collective/homebrew-tap
+          tap-token: ${{ secrets.TAP_GITHUB_TOKEN }}
