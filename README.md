@@ -6,17 +6,17 @@ for each job. No local Linux or Windows workers are involved.
 
 ## Run on a Mac
 
-Use an Apple Silicon host with Swift 6, Command Line Tools, Homebrew and the
+Use an Apple Silicon host with Command Line Tools, Homebrew and the
 GitHub CLI. Budget 6 cores, 12 GiB RAM, and space for a macOS image and a build.
 Review the base image and its license before use. The sample pins the macOS 15.7.7 image used for the pilot. Refresh the
 image and runner checksum as upstream security updates become available.
 
 ```sh
+brew install --cask open-cli-collective/tap/mac-relay
 brew install openai/tools/tart
 tart clone ghcr.io/cirruslabs/macos-sequoia-base@sha256:9221c8e58f8c16d20571fd17ea6ede7655cfb0256a9a5efc947bf81280949738 mac-relay-base
 gh auth status
-./build.sh
-open ".build/Mac Relay.app"
+open -a "Mac Relay"
 ```
 
 The app launches paused. Click the circle in the menu bar and choose
@@ -87,7 +87,11 @@ arm64-only executable and both helper scripts.
 A `vMAJOR.MINOR.PATCH` tag on a commit reachable from main triggers the
 release workflow. The relay can compile the app. A GitHub-hosted Mac signs
 and publishes only the ZIP and checksum to GitHub Releases, using the
-`release` environment. No CLI package registry is involved.
+`release` environment. The Homebrew job downloads the published ZIP and checksum,
+compares both with the signing job digest, then updates the
+[Mac Relay cask](https://github.com/open-cli-collective/homebrew-tap/blob/main/Casks/mac-relay.rb)
+using `TAP_GITHUB_TOKEN`. For self-signed releases the cask removes quarantine
+after Homebrew verifies the checksum. Notarized releases retain quarantine.
 
 Signing requires `MACOS_CERT_P12` (base64), `MACOS_CERT_PASSWORD` and
 `MACOS_CERT_LEAF_SHA` (certificate SHA-1). The default organization
@@ -99,6 +103,8 @@ and supply `APPLE_API_KEY_P8_BASE64`, `APPLE_API_KEY_ID` and
 and a valid stapled ticket before publishing.
 
 ## Development
+
+Building from source requires Swift 6.
 
 ```sh
 python3 -m unittest discover -s tests
