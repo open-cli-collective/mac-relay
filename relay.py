@@ -16,6 +16,7 @@ LABEL = "mac-relay-sequoia"
 VARIABLE = "MAC_RELAY_ONLINE_AT"
 ORG = "open-cli-collective"
 WORKFLOWS = {
+    f"{ORG}/Retune/.github/workflows/release-jobs.yml@d5a3afaece0a4b88ebf093f110f7f6daf6cd8372",
     f"{ORG}/.github/.github/workflows/release.yml@bd15f0a8e0499c5b47c4c09b022581d05c315df4",
     f"{ORG}/mac-relay/.github/workflows/build.yml@a7b2aa268a019092782bf5559c5aa0e85e011e23",
 }
