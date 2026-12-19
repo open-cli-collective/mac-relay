@@ -10,4 +10,21 @@ runs:
   using: composite
   steps:
     - shell: bash
-      run: ./build.sh
+      env:
+        TASK: ${{ inputs.task }}
+      run: |
+        version=0.0.0
+        if [[ "$TASK" == release ]]; then
+          [[ "$GITHUB_REF" == refs/tags/v* ]]
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          version=${GITHUB_REF_NAME#v}
+        fi
+        ./build.sh "$version"
+        bash package.sh
+    - if: inputs.task == 'release'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: mac-relay-arm64
+        path: .build/dist/Mac-Relay-*-macos-arm64.zip
+        if-no-files-found: error
+        retention-days: 1
