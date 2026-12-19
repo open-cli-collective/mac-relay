@@ -1,0 +1,62 @@
+name: Mac Relay
+on:
+  workflow_call:
+    inputs:
+      task:
+        type: string
+        required: true
+      hosted:
+        type: string
+        default: macos-latest
+      parameters:
+        type: string
+        default: '{}'
+      minutes:
+        type: number
+        default: 60
+permissions:
+  contents: read
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    outputs:
+      local: ${{ steps.check.outputs.local }}
+    steps:
+      - id: check
+        env:
+          HEARTBEAT: ${{ vars.MAC_RELAY_ONLINE_AT }}
+          EVENT: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          HOSTED: ${{ inputs.hosted }}
+        run: |
+          local=false
+          now=$(date +%s)
+          case "$EVENT" in
+            pull_request) [[ $HEAD_REPOSITORY == "$REPOSITORY" ]] || exit 0 ;;
+            push|workflow_dispatch|schedule|release|merge_group|repository_dispatch) ;;
+            *) exit 0 ;;
+          esac
+          if [[ $REPOSITORY == open-cli-collective/* &&
+                $HOSTED =~ ^macos-(latest|15|14)$ && $HEARTBEAT =~ ^[0-9]{10}$ ]] &&
+             (( 10#$HEARTBEAT <= now && now - 10#$HEARTBEAT < 90 )); then
+            local=true
+          fi
+          echo "local=$local" >> "$GITHUB_OUTPUT"
+  build:
+    needs: route
+    if: ${{ !cancelled() }}
+    # Never accept a runner label from the caller.
+    runs-on: ${{ needs.route.outputs.local == 'true' && 'mac-relay-sequoia' || inputs.hosted == 'macos-15' && 'macos-15' || inputs.hosted == 'macos-14' && 'macos-14' || 'macos-latest' }}
+    timeout-minutes: ${{ inputs.minutes }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/mac-relay
+        with:
+          task: ${{ inputs.task }}
+          parameters: ${{ inputs.parameters }}
