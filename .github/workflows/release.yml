@@ -1,0 +1,87 @@
+name: Release Mac Relay for Apple Silicon
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    uses: open-cli-collective/mac-relay/.github/workflows/build.yml@a7b2aa268a019092782bf5559c5aa0e85e011e23
+    with:
+      task: release
+      hosted: macos-15
+
+  sign-and-publish:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag before accessing credentials
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: mac-relay-arm64
+          path: incoming
+      - name: Check the version and architecture
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          ditto -x -k "incoming/Mac-Relay-$version-macos-arm64.zip" .build
+          app=".build/Mac Relay.app"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+          test "$(lipo -archs "$app/Contents/MacOS/MacRelay")" = arm64
+          codesign --verify --strict --deep "$app"
+      - uses: apple-actions/import-codesign-certs@fe74d46e82474f87e1ba79832ad28a4013d0e33a
+        with:
+          p12-file-base64: ${{ secrets.MACOS_CERT_P12 }}
+          p12-password: ${{ secrets.MACOS_CERT_PASSWORD }}
+      - name: Sign the app with the configured certificate
+        env:
+          LEAF: ${{ secrets.MACOS_CERT_LEAF_SHA }}
+          NOTARIZE: ${{ vars.MAC_RELAY_NOTARIZE }}
+        run: |
+          [[ "$LEAF" =~ ^[a-fA-F0-9]{40}$ ]]
+          timestamp=--timestamp=none
+          if [[ "$NOTARIZE" == true ]]; then timestamp=--timestamp; fi
+          app=".build/Mac Relay.app"
+          codesign --force --options runtime "$timestamp" --sign "$LEAF" "$app"
+          codesign --verify --deep --strict -R="identifier \"org.open-cli-collective.mac-relay\" and certificate leaf = H\"$LEAF\"" "$app"
+      - name: Notarize and staple Developer ID releases
+        if: vars.MAC_RELAY_NOTARIZE == 'true'
+        env:
+          KEY: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/notary.XXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEY" | base64 -D > "$key"
+          app=".build/Mac Relay.app"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/submit.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/submit.zip" --key "$key" --key-id "$KEY_ID" --issuer "$ISSUER" --wait
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          spctl --assess --type execute "$app"
+      - name: Package and verify the signed ZIP
+        run: bash package.sh
+      - name: Publish only the arm64 ZIP and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTARIZE: ${{ vars.MAC_RELAY_NOTARIZE }}
+        run: |
+          file=".build/dist/Mac-Relay-${GITHUB_REF_NAME#v}-macos-arm64.zip"
+          notes="Apple Silicon only. Signed with the organization certificate. Not notarized by Apple."
+          if [[ "$NOTARIZE" == true ]]; then notes="Apple Silicon only. Developer ID signed and notarized by Apple."; fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --notes "$notes" "$file" "$file.sha256"

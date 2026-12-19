@@ -72,11 +72,37 @@ one job. The controller deletes the clone after the job and boots a fresh clone.
 After a host crash, inspect `tart list` for abandoned `mac-relay-<suffix>` clones.
 Keep `mac-relay-base` pristine.
 
+## Apple Silicon releases
+
+The app is built with Swift for arm64 only, targeting macOS 13 or later.
+Install Command Line Tools, Tart and GitHub CLI on the host. The app includes
+its Python controller, which uses only the standard library. There is no pip
+install or bundled Python interpreter.
+
+For a local packaging check, run `./build.sh 0.1.0` and `bash package.sh`.
+The ad-hoc signed test ZIP and SHA-256 file are under `.build/dist`.
+The package check extracts the ZIP, verifies the signature and requires an
+arm64-only executable and both helper scripts.
+
+A `vMAJOR.MINOR.PATCH` tag on a commit reachable from main triggers the
+release workflow. The relay can compile the app. A GitHub-hosted Mac signs
+and publishes only the ZIP and checksum to GitHub Releases, using the
+`release` environment. No CLI package registry is involved.
+
+Signing requires `MACOS_CERT_P12` (base64), `MACOS_CERT_PASSWORD` and
+`MACOS_CERT_LEAF_SHA` (certificate SHA-1). The default organization
+certificate is self-signed. It does not confer Apple trust. To distribute
+notarized builds, configure a Developer ID Application certificate and
+its fingerprint in the release environment, set `MAC_RELAY_NOTARIZE=true`,
+and supply `APPLE_API_KEY_P8_BASE64`, `APPLE_API_KEY_ID` and
+`APPLE_API_ISSUER`. The workflow then requires an accepted submission
+and a valid stapled ticket before publishing.
+
 ## Development
 
 ```sh
 python3 -m unittest discover -s tests
-shellcheck build.sh guest.sh
+shellcheck build.sh package.sh guest.sh
 actionlint
 ./build.sh
 ```
