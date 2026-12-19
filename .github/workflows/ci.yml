@@ -1,0 +1,32 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  pr-title:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: open-cli-collective/.github/actions/pr-title@74d24fcd862d7b9cbe8f6fdda31db6a833e3d706
+        with:
+          title: ${{ github.event.pull_request.title }}
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - run: python3 -m unittest discover -s tests
+      - run: shellcheck build.sh guest.sh
+  mac:
+    uses: open-cli-collective/mac-relay/.github/workflows/build.yml@a7b2aa268a019092782bf5559c5aa0e85e011e23
+    with:
+      task: build
+      hosted: macos-15
+  build:
+    needs: mac
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.mac.result }}" = success

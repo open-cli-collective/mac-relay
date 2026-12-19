@@ -15,11 +15,11 @@ final class RelayMenu: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
-        menu.addItem(withTitle: "Mac Relay  ·  Retune", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Mac Relay  ·  Open CLI Collective", action: nil, keyEquivalent: "")
         menu.addItem(status)
         menu.addItem(.separator())
         menu.addItem(toggle)
-        menu.addItem(withTitle: "View Actions", action: #selector(actions), keyEquivalent: "")
+        menu.addItem(withTitle: "View runners", action: #selector(actions), keyEquivalent: "")
         menu.addItem(withTitle: "Open log", action: #selector(openLog), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Mac Relay", action: #selector(quit), keyEquivalent: "q")
@@ -30,6 +30,7 @@ final class RelayMenu: NSObject, NSApplicationDelegate {
         }
         item.menu = menu
         show("Paused")
+        if CommandLine.arguments.contains("--enable") { change() }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             Task { @MainActor in self.refresh() }
         }
@@ -98,7 +99,7 @@ final class RelayMenu: NSObject, NSApplicationDelegate {
     }
 
     @objc private func actions() {
-        NSWorkspace.shared.open(URL(string: "https://github.com/open-cli-collective/Retune/actions")!)
+        NSWorkspace.shared.open(URL(string: "https://github.com/organizations/open-cli-collective/settings/actions/runners")!)
     }
 
     @objc private func openLog() {

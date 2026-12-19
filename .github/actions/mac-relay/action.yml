@@ -1,0 +1,13 @@
+name: Build the Mac Relay app
+description: Compile and verify the menu bar app on Apple Silicon
+inputs:
+  task:
+    description: Build identifier
+    required: true
+  parameters:
+    description: Reserved
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: ./build.sh

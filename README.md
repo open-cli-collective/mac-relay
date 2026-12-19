@@ -1,8 +1,8 @@
 # Mac Relay
 
 Offer one disposable Apple Silicon Mac to GitHub Actions from your menu bar.
-The first supported build is Retune's unsigned macOS 15 arm64 bundle.
-Release signing stays on GitHub. No local Linux workers are involved.
+The Open CLI Collective uses a shared supervisor and a new macOS 15 VM
+for each job. No local Linux or Windows workers are involved.
 
 ## Run on a Mac
 
@@ -26,65 +26,51 @@ an idle worker to shut down, including a grace period for work already routed.
 Quit follows the same drain path. The app requests wakefulness during builds,
 but closing the lid or losing connectivity can still interrupt a job.
 
-The host uses the signed-in `gh` identity to read the runner group, create
-and remove ephemeral organization runners, and set a repository Actions
-variable. Use a dedicated identity with organization self-hosted runners
-write and repository variables write access where possible. The guest gets
-a single-use registration over stdin. No host directories are shared.
+The host uses the signed-in `gh` identity for organization runner management and
+the organization Actions variable `MAC_RELAY_ONLINE_AT`. The guest gets a
+single-use registration over stdin. No host directories are shared.
 Logs are in `~/Library/Application Support/Mac Relay/relay.log`.
 
-## Pilot configuration
+## Routing
 
-The menu app defaults to `open-cli-collective/Retune`, runner group 3, and
-`.github/workflows/ci.yml@refs/heads/main`. For a different installation,
-create a dedicated group scoped to exactly one repository and that workflow
-on main. Only allow public repositories if you accept the risk of running
-their trusted main-branch code on your network. The host checks both restrictions
-before registration. A workflow condition alone is insufficient isolation.
+The runner group allows selected repositories and only the immutable workflow
+revisions listed in `relay.py`. A PR cannot request the local label directly.
+The build workflow checks the original event and compares the PR head repository
+with the base repository. It only accepts local work for matching PRs, pushes,
+dispatches, releases, merge groups and schedules. Forks, missing source repositories,
+`pull_request_target`, and other events use GitHub-hosted runners. Keep the
+allowlist in sync with the group when rolling out a reviewed workflow revision.
 
-For a single job from Terminal, use the numeric group ID for your organization.
-
-```sh
-python3 relay.py --repo OWNER/REPO --group 3 --once
-```
-
-Use the reusable workflow as a prerequisite of the macOS job. Pin the selector
-to a reviewed commit. Only the host needs organization permissions.
+Call this workflow from the consuming repository and define its steps in
+`.github/actions/mac-relay/action.yml` as a composite action. The workflow
+checks out the caller without persisting credentials. It supplies `task` and
+`parameters` (a JSON string) to the composite. No runner credential is needed.
 
 ```yaml
 jobs:
-  select-macos:
-    permissions: {}
-    uses: open-cli-collective/mac-relay/.github/workflows/select.yml@f8239d6d603d7b87073164709e3ce12ab71215d9
+  mac:
+    uses: open-cli-collective/mac-relay/.github/workflows/build.yml@a7b2aa268a019092782bf5559c5aa0e85e011e23
     with:
-      heartbeat: ${{ vars.MAC_RELAY_READY_AT || '' }}
-  bundle:
-    needs: select-macos
-    if: ${{ !cancelled() }}
-    runs-on: ${{ needs.select-macos.outputs.runner == 'mac-relay-sequoia' && 'mac-relay-sequoia' || 'macos-15' }}
-    steps:
-      - run: sw_vers
+      task: build
+      hosted: macos-15
 ```
 
-## Lifecycle and limits
+The controller publishes an organization heartbeat every 30 seconds while a VM
+is online, including during a job. Concurrent jobs queue for successive disposable
+VMs. A missing, invalid or 90-second-old signal selects hosted macOS.
+Pausing withdraws the signal and drains already-routed jobs before shutting down.
+GitHub cannot redirect jobs already queued when a Mac unexpectedly goes offline.
+Re-enable the app or cancel and rerun after expiry. Use one supervisor per group.
 
-A fresh Tart clone boots with clipboard and audio disabled. Guest firewall
-rules restrict local destinations and inbound traffic. These are defense in
-depth only. An administrator inside the guest can change its firewall.
-Use trusted builds only. Keep untrusted PRs and signing secrets off the VM.
+## Isolation
 
-The controller verifies the runner archive checksum and registers a new JIT
-runner. Every 30 seconds while idle it writes a Unix timestamp to
-`MAC_RELAY_READY_AT`. Busy and paused workers clear the signal. PRs, missing
-or malformed values, and signals at least 90 seconds old select hosted macOS.
-When the job ends the controller discards the VM and starts a new one.
-
-Routing is a snapshot. Concurrent pushes can see the same idle signal, and
-GitHub cannot redirect an already queued job if the Mac goes offline.
-Re-enable the app to serve queued jobs or cancel and rerun after expiry.
-Use one controller per repository. If the host crashes, inspect `tart list`
-and remove any abandoned `mac-relay-<random suffix>` clones after confirming
-no build is active. Keep `mac-relay-base` pristine.
+Each clone has clipboard and audio disabled. The guest installs firewall rules
+before registration and verifies the runner archive checksum. An administrator
+inside the VM can change guest firewall rules, so only run trusted repository
+branches and protect release credentials with environment gates. A runner serves
+one job. The controller deletes the clone after the job and boots a fresh clone.
+After a host crash, inspect `tart list` for abandoned `mac-relay-<suffix>` clones.
+Keep `mac-relay-base` pristine.
 
 ## Development
 
