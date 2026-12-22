@@ -73,7 +73,9 @@ final class RelayMenu: NSObject, NSApplicationDelegate, UNUserNotificationCenter
         let content = UNMutableNotificationContent()
         content.title = "Mac Relay stopped"
         let lines = (try? String(contentsOf: log, encoding: .utf8))?.split(whereSeparator: \.isNewline)
-        content.body = lines?.last.map { String($0.prefix(200)) } ?? "Open the log for details."
+        let reason = lines?.last.map(String.init)?
+            .replacingOccurrences(of: "^[0-9-]{10}T[0-9:]{8} ", with: "", options: .regularExpression)
+        content.body = reason.map { String($0.prefix(200)) } ?? "Open the log for details."
         content.sound = .default
         let body = content.body
         let request = UNNotificationRequest(identifier: "stopped", content: content, trigger: nil)

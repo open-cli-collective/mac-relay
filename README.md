@@ -29,7 +29,8 @@ but closing the lid or losing connectivity can still interrupt a job.
 The host uses the signed-in `gh` identity for organization runner management and
 the organization Actions variable `MAC_RELAY_ONLINE_AT`. The guest gets a
 single-use registration over stdin. No host directories are shared.
-Logs are in `~/Library/Application Support/Mac Relay/relay.log`.
+Logs are in `~/Library/Application Support/Mac Relay/relay.log`. Each line starts
+with the local time, such as `2026-12-22T05:29:32`.
 
 Failures are retried with increasing delays for about 45 minutes, and the count
 resets after a completed job or 30 minutes online. The app then stops and sends a notification.

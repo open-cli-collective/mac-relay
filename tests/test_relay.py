@@ -1,4 +1,6 @@
+import calendar
 import subprocess
+import sys
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -175,3 +177,33 @@ class Retries(unittest.TestCase):
         cycle.return_value = False
         relay.supervise(3)
         cycle.assert_called_once_with(3)
+
+
+class Log(unittest.TestCase):
+    def test_every_line_has_local_time(self):
+        script = """
+import subprocess, sys, relay
+with relay.timestamped():
+    print("ours", flush=True)
+    subprocess.run(["sh", "-c", "echo child; echo; echo error >&2; printf partial"])
+    sys.exit(3)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=20,
+            env={"TZ": "Etc/GMT+5"},
+        )
+        self.assertEqual(result.returncode, 3)
+        lines = result.stdout.decode().splitlines()
+        self.assertEqual(
+            [line.split(" ", 1)[1] for line in lines],
+            ["ours", "child", "error", "partial"],
+        )
+        expected = time.time() - 5 * 3600
+        for line in lines:
+            value = line.split(" ", 1)[0]
+            self.assertRegex(value, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$")
+            logged = time.strptime(value, "%Y-%m-%dT%H:%M:%S")
+            self.assertLess(abs(calendar.timegm(logged) - expected), 30)

@@ -1,13 +1,17 @@
 """One idle macOS VM, one Actions job, then discard the entire VM."""
 
 import argparse
+import contextlib
+from datetime import datetime
 import fcntl
 import json
+import os
 from pathlib import Path
 import re
 import signal
 import subprocess as sp
 import sys
+import threading
 import time
 import uuid
 
@@ -32,6 +36,38 @@ online_since = None
 
 class FatalError(RuntimeError):
     """A failure that retrying cannot fix or could make worse."""
+
+
+def stamp(source, target):
+    with open(source, "rb") as lines, open(target, "wb", buffering=0) as log:
+        for line in lines:
+            if line.strip():
+                now = datetime.now().isoformat(timespec="seconds")
+                log.write(f"{now} ".encode() + line.rstrip(b"\r\n") + b"\n")
+
+
+@contextlib.contextmanager
+def timestamped():
+    """Prefix every line of output, including from child processes, with local time."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = os.dup(1), os.dup(2)
+    source, sink = os.pipe()
+    writer = threading.Thread(target=stamp, args=(source, os.dup(1)), daemon=True)
+    writer.start()
+    os.dup2(sink, 1)
+    os.dup2(sink, 2)
+    os.close(sink)
+    try:
+        yield
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        for number, original in enumerate(saved, 1):
+            os.dup2(original, number)
+            os.close(original)
+        # A child that outlives us could hold the pipe open.
+        writer.join(timeout=5)
 
 
 def stop(*_):
@@ -325,8 +361,11 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(exc if isinstance(exc, FatalError) else describe(exc), file=sys.stderr)
-        sys.exit(1)
+    with timestamped():
+        try:
+            main()
+        except Exception as exc:
+            print(
+                exc if isinstance(exc, FatalError) else describe(exc), file=sys.stderr
+            )
+            sys.exit(1)
