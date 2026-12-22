@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import json
 from pathlib import Path
+import re
 import signal
 import subprocess as sp
 import sys
@@ -15,12 +16,20 @@ HOME = Path.home() / "Library/Application Support/Mac Relay"
 LABEL = "mac-relay-sequoia"
 VARIABLE = "MAC_RELAY_ONLINE_AT"
 ORG = "open-cli-collective"
+# GitHub enforces the exact revisions. The group may only name these files.
 WORKFLOWS = {
-    f"{ORG}/Retune/.github/workflows/release-jobs.yml@89ead48bc950f40f5119344b255e332c1ed2b9d0",
-    f"{ORG}/.github/.github/workflows/release.yml@bd15f0a8e0499c5b47c4c09b022581d05c315df4",
-    f"{ORG}/mac-relay/.github/workflows/build.yml@a7b2aa268a019092782bf5559c5aa0e85e011e23",
+    f"{ORG}/Retune/.github/workflows/release-jobs.yml",
+    f"{ORG}/.github/.github/workflows/release.yml",
+    f"{ORG}/mac-relay/.github/workflows/build.yml",
 }
+# About 45 minutes of consecutive failures before giving up.
+RETRY_DELAYS = (30, 60, 120, 240, 480, 900, 900)
 stopping = False
+came_online = False
+
+
+class FatalError(RuntimeError):
+    """A failure that retrying cannot fix or could make worse."""
 
 
 def stop(*_):
@@ -50,6 +59,15 @@ def api(endpoint, payload=None):
     )
 
 
+def describe(exc):
+    # Subprocess errors otherwise print whole commands, including guest.sh.
+    if isinstance(exc, sp.CalledProcessError):
+        return f"{' '.join(exc.cmd[:3])} exited with status {exc.returncode}"
+    if isinstance(exc, sp.TimeoutExpired):
+        return f"{' '.join(exc.cmd[:3])} timed out"
+    return f"{type(exc).__name__}: {exc}"
+
+
 def publish(value):
     command(
         "gh",
@@ -66,16 +84,34 @@ def publish(value):
     )
 
 
+def allowed(workflow):
+    path, _, revision = workflow.rpartition("@")
+    return path in WORKFLOWS and re.fullmatch(r"[0-9a-f]{40}", revision) is not None
+
+
 def check_group(group):
     policy = api(f"orgs/{ORG}/actions/runner-groups/{group}")
     if (
         policy["visibility"] != "selected"
         or not policy["restricted_to_workflows"]
-        or set(policy["selected_workflows"]) != WORKFLOWS
+        or not policy["selected_workflows"]
+        or not all(map(allowed, policy["selected_workflows"]))
     ):
-        raise RuntimeError(
+        raise FatalError(
             "Unexpected runner access policy. Check the pinned workflows."
         )
+
+
+def discard(vm, host):
+    # Retrying past a VM that will not go away would accumulate running VMs.
+    try:
+        if host.poll() is None:
+            sp.run(["tart", "stop", "--timeout", "8", vm])
+            host.terminate()
+            host.wait(timeout=30)
+        sp.run(["tart", "delete", vm], check=True)
+    except (OSError, sp.SubprocessError) as exc:
+        raise FatalError(f"Could not remove {vm}: {describe(exc)}") from exc
 
 
 def boot(vm):
@@ -107,13 +143,12 @@ def boot(vm):
             time.sleep(2)
         raise RuntimeError("Guest agent did not start")
     except BaseException:
-        proc.terminate()
-        proc.wait(timeout=30)
-        sp.run(["tart", "delete", vm])
+        discard(vm, proc)
         raise
 
 
 def serve(runner_id, listener):
+    global came_online
     endpoint = f"orgs/{ORG}/actions/runners/{runner_id}"
     advertised = False
     next_update = 0
@@ -136,7 +171,7 @@ def serve(runner_id, listener):
             if online and not stopping:
                 if time.monotonic() >= next_update:
                     publish(int(time.time()))
-                    advertised = True
+                    advertised = came_online = True
                     next_update = time.monotonic() + 30
                 report("Building · " + ORG if busy else "Ready · macOS 15 arm64")
             elif advertised or stopping:
@@ -214,12 +249,57 @@ def cycle(group):
             except sp.TimeoutExpired:
                 report("Runner removal timed out")
         if host:
-            if host.poll() is None:
-                sp.run(["tart", "stop", "--timeout", "8", vm])
-                host.wait(timeout=30)
-            sp.run(["tart", "delete", vm], check=True)
+            discard(vm, host)
         if listener:
             listener.wait(timeout=30)
+
+
+def withdraw():
+    # Best effort. Selectors ignore a heartbeat after 90 seconds anyway.
+    try:
+        publish(0)
+    except (OSError, sp.SubprocessError) as exc:
+        print("Could not withdraw heartbeat: " + describe(exc), flush=True)
+
+
+def pause_before_retry(seconds):
+    deadline = time.monotonic() + seconds
+    while not stopping and time.monotonic() < deadline:
+        time.sleep(1)
+
+
+def supervise(group, once=False):
+    global came_online
+    failures = 0
+    withdraw()
+    try:
+        while True:
+            came_online = False
+            try:
+                check_group(group)
+                completed = cycle(group)
+            except FatalError:
+                raise
+            except Exception as exc:
+                failures = 1 if came_online else failures + 1
+                if once or stopping or failures > len(RETRY_DELAYS):
+                    raise
+                withdraw()
+                delay = RETRY_DELAYS[failures - 1]
+                print(describe(exc), flush=True)
+                report(f"Retrying in {delay} seconds")
+                pause_before_retry(delay)
+                if stopping:
+                    return
+                continue
+            failures = 0
+            if once or not completed:
+                return
+            # On pause, serve already-routed jobs until a fresh VM is idle.
+            if stopping:
+                withdraw()
+    finally:
+        withdraw()
 
 
 def main():
@@ -232,18 +312,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         signal.signal(signal.SIGINT, stop)
         signal.signal(signal.SIGTERM, stop)
-        check_group(args.group)
-        publish(0)
-        try:
-            while True:
-                completed = cycle(args.group)
-                if args.once or not completed:
-                    break
-                # On pause, serve already-routed jobs until a fresh VM is idle.
-                if stopping:
-                    publish(0)
-        finally:
-            publish(0)
+        supervise(args.group, args.once)
         report("Paused")
 
 
@@ -251,5 +320,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print(str(exc), file=sys.stderr)
+        print(exc if isinstance(exc, FatalError) else describe(exc), file=sys.stderr)
         sys.exit(1)
