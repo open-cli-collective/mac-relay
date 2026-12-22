@@ -19,6 +19,19 @@ gh auth status
 open -a "Mac Relay"
 ```
 
+Jobs only have the tools in `mac-relay-base`. Some repositories test with Chrome,
+which the upstream image lacks. Install it once, before enabling the runner:
+
+```sh
+tart run --no-graphics mac-relay-base &
+tart exec mac-relay-base /opt/homebrew/bin/brew install --cask google-chrome
+tart exec mac-relay-base /bin/bash -c 'sync; sudo -n /sbin/shutdown -h now'
+```
+
+Wait a few seconds after the first command for the VM to start. To change the image
+later, clone it, update and test the clone, then swap the two with `tart rename`.
+Every job still gets a fresh clone. Repeat these steps after refreshing the upstream image.
+
 The app launches paused. Click the circle in the menu bar and choose
 **Enable runner**. Wait for **Ready** before pushing. **Finish job and pause**
 withdraws the idle signal and lets a job finish. Allow about two minutes for
@@ -81,7 +94,7 @@ inside the VM can change guest firewall rules, so only run trusted repository
 branches and protect release credentials with environment gates. A runner serves
 one job. The controller deletes the clone after the job and boots a fresh clone.
 After a host crash, inspect `tart list` for abandoned `mac-relay-<suffix>` clones.
-Keep `mac-relay-base` pristine.
+Only change `mac-relay-base` to add shared tools, and never run jobs in it.
 
 ## Apple Silicon releases
 
