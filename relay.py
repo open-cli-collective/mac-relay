@@ -24,8 +24,10 @@ WORKFLOWS = {
 }
 # About 45 minutes of consecutive failures before giving up.
 RETRY_DELAYS = (30, 60, 120, 240, 480, 900, 900)
+# Time online that shows a runner works, so earlier failures no longer count.
+HEALTHY_SECONDS = 1800
 stopping = False
-came_online = False
+online_since = None
 
 
 class FatalError(RuntimeError):
@@ -148,7 +150,7 @@ def boot(vm):
 
 
 def serve(runner_id, listener):
-    global came_online
+    global online_since
     endpoint = f"orgs/{ORG}/actions/runners/{runner_id}"
     advertised = False
     next_update = 0
@@ -171,7 +173,9 @@ def serve(runner_id, listener):
             if online and not stopping:
                 if time.monotonic() >= next_update:
                     publish(int(time.time()))
-                    advertised = came_online = True
+                    advertised = True
+                    if online_since is None:
+                        online_since = time.monotonic()
                     next_update = time.monotonic() + 30
                 report("Building · " + ORG if busy else "Ready · macOS 15 arm64")
             elif advertised or stopping:
@@ -269,19 +273,23 @@ def pause_before_retry(seconds):
 
 
 def supervise(group, once=False):
-    global came_online
+    global online_since
     failures = 0
     withdraw()
     try:
         while True:
-            came_online = False
+            online_since = None
             try:
                 check_group(group)
                 completed = cycle(group)
             except FatalError:
                 raise
             except Exception as exc:
-                failures = 1 if came_online else failures + 1
+                healthy = (
+                    online_since is not None
+                    and time.monotonic() - online_since >= HEALTHY_SECONDS
+                )
+                failures = 1 if healthy else failures + 1
                 if once or stopping or failures > len(RETRY_DELAYS):
                     raise
                 withdraw()

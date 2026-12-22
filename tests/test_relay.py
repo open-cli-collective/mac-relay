@@ -1,4 +1,5 @@
 import subprocess
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -120,19 +121,36 @@ class Retries(unittest.TestCase):
             [c.args[0] for c in pause.call_args_list], list(relay.RETRY_DELAYS)
         )
 
-    def test_serving_resets_the_count(self, cycle, check, pause, publish, report):
-        results = iter([False, False, True, None])
+    def test_healthy_service_resets_the_count(
+        self, cycle, check, pause, publish, report
+    ):
+        results = iter([0, 0, relay.HEALTHY_SECONDS + 1, None])
 
         def run(group):
-            online = next(results)
-            if online is None:
+            served = next(results)
+            if served is None:
                 return False
-            relay.came_online = online
+            relay.online_since = time.monotonic() - served
             raise RuntimeError("Runner lost connection")
 
         cycle.side_effect = run
         relay.supervise(3)
         self.assertEqual([c.args[0] for c in pause.call_args_list], [30, 60, 30])
+
+    def test_gives_up_when_every_job_fails(self, cycle, check, pause, publish, report):
+        def run(group):
+            relay.online_since = time.monotonic()
+            raise RuntimeError("Guest runner exited with status 1")
+
+        cycle.side_effect = run
+        with self.assertRaises(RuntimeError):
+            relay.supervise(3)
+        self.assertEqual(pause.call_count, len(relay.RETRY_DELAYS))
+
+    def test_completed_job_resets_the_count(self, cycle, check, pause, publish, report):
+        cycle.side_effect = [self.error, True, self.error, False]
+        relay.supervise(3)
+        self.assertEqual([c.args[0] for c in pause.call_args_list], [30, 30])
 
     def test_fatal_is_not_retried(self, cycle, check, pause, publish, report):
         check.side_effect = relay.FatalError("policy")

@@ -77,10 +77,10 @@ final class RelayMenu: NSObject, NSApplicationDelegate, UNUserNotificationCenter
         content.sound = .default
         let body = content.body
         let request = UNNotificationRequest(identifier: "stopped", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request) { error in
+        UNUserNotificationCenter.current().add(request) { @Sendable error in
             guard let error else { return }
             NSLog("Could not notify: %@", error.localizedDescription)
-            UNUserNotificationCenter.current().getNotificationSettings { settings in
+            UNUserNotificationCenter.current().getNotificationSettings { @Sendable settings in
                 NSLog("Notification authorization: %ld", settings.authorizationStatus.rawValue)
                 // Respect an explicit opt-out.
                 if settings.authorizationStatus != .denied { Self.notifyWithScript(body) }
@@ -111,7 +111,7 @@ final class RelayMenu: NSObject, NSApplicationDelegate, UNUserNotificationCenter
             if process.isRunning { process.terminate() }
             return
         }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, error in
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { @Sendable _, error in
             if let error { NSLog("Notifications unavailable: %@", error.localizedDescription) }
         }
         do {

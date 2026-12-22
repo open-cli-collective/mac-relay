@@ -32,7 +32,7 @@ single-use registration over stdin. No host directories are shared.
 Logs are in `~/Library/Application Support/Mac Relay/relay.log`.
 
 Failures are retried with increasing delays for about 45 minutes, and the count
-resets once a runner comes online. The app then stops and sends a notification.
+resets after a completed job or 30 minutes online. The app then stops and sends a notification.
 A runner group policy it does not recognize, or a VM it cannot remove, stops it
 immediately.
 
