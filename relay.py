@@ -30,8 +30,11 @@ WORKFLOWS = {
 RETRY_DELAYS = (30, 60, 120, 240, 480, 900, 900)
 # Time online that shows a runner works, so earlier failures no longer count.
 HEALTHY_SECONDS = 1800
+STAMPED = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d - ")
 stopping = False
 online_since = None
+last_report = None
+followers = []
 
 
 class FatalError(RuntimeError):
@@ -41,9 +44,14 @@ class FatalError(RuntimeError):
 def stamp(source, target):
     with open(source, "rb") as lines, open(target, "wb", buffering=0) as log:
         for line in lines:
-            if line.strip():
+            if not line.strip():
+                continue
+            line = line.rstrip(b"\r\n")
+            # Build steps carry the time GitHub recorded for them.
+            if not STAMPED.match(line):
                 now = datetime.now().isoformat(timespec="seconds")
-                log.write(f"{now} ".encode() + line.rstrip(b"\r\n") + b"\n")
+                line = f"{now} - ".encode() + line
+            log.write(line + b"\n")
 
 
 @contextlib.contextmanager
@@ -76,7 +84,11 @@ def stop(*_):
 
 
 def report(message):
-    print(message, flush=True)
+    global last_report
+    # Builds are logged step by step. The status file still needs every update.
+    if message != last_report and not message.startswith("Building"):
+        print(message, flush=True)
+    last_report = message
     tmp = HOME / "status.tmp"
     tmp.write_text(message)
     tmp.replace(HOME / "status")
@@ -185,7 +197,108 @@ def boot(vm):
         raise
 
 
-def serve(runner_id, listener):
+def when(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+class JobLog:
+    """Log the steps of a VM's job without delaying the runner."""
+
+    def __init__(self, vm):
+        self.vm = vm
+        self.run = self.job = self.label = None
+        self.started = set()
+        self.finished = set()
+        self.ended = threading.Event()
+
+    def start(self):
+        if self.run:
+            return
+        try:
+            data = command(
+                "tart",
+                "exec",
+                self.vm,
+                "/bin/bash",
+                "-c",
+                'cat "$HOME/relay-job" 2>/dev/null',
+                timeout=5,
+            ).decode()
+        except (OSError, sp.SubprocessError):
+            return  # The hook has not run yet. The next poll tries again.
+        match = re.fullmatch(rf"({ORG}/[\w.-]+) (\d+) (\d+)\n", data, re.ASCII)
+        if not match:
+            return
+        self.run = match.groups()
+        thread = threading.Thread(target=self.follow, daemon=True)
+        followers[:] = [t for t in followers if t.is_alive()] + [thread]
+        thread.start()
+
+    def follow(self):
+        deadline = None
+        error = "GitHub did not report completion"
+        while True:
+            try:
+                if self.update():
+                    return
+            except Exception as exc:
+                error = describe(exc)
+            if self.ended.is_set():
+                deadline = deadline or time.monotonic() + 60
+                if time.monotonic() >= deadline:
+                    name = self.label or " ".join(self.run)
+                    print(f"Lost track of {name}: {error}", flush=True)
+                    return
+                time.sleep(3)
+            else:
+                self.ended.wait(10)
+
+    def update(self):
+        repository, run, attempt = self.run
+        if self.job is None:
+            jobs = api(
+                f"repos/{repository}/actions/runs/{run}/attempts/{attempt}/jobs"
+                "?per_page=100"
+            )["jobs"]
+            job = next((j for j in jobs if j["runner_name"] == self.vm), None)
+            if job is None:
+                return False
+            pulls = api(f"repos/{repository}/actions/runs/{run}")["pull_requests"]
+            pull = f" PR#{pulls[0]['number']}" if pulls else ""
+            self.label = (
+                f"{repository} {job['head_branch']}{pull} {job['head_sha'][:7]} "
+                f"[{job['workflow_name']}: {job['name']}] {job['html_url']}"
+            )
+            self.job = job["id"]
+        else:
+            job = api(f"repos/{repository}/actions/jobs/{self.job}")
+        self.log(job["steps"])
+        return job["status"] == "completed"
+
+    def log(self, steps):
+        events = []
+        for step in steps:
+            number = step["number"]
+            if step["conclusion"] == "skipped" or not step["started_at"]:
+                continue
+            begin = when(step["started_at"])
+            if number not in self.started:
+                self.started.add(number)
+                events.append((begin, number, 0, "Started", step["name"]))
+            if step["completed_at"] and number not in self.finished:
+                self.finished.add(number)
+                end = when(step["completed_at"])
+                duration = round((end - begin).total_seconds() * 1000)
+                result = f"{step['name']} {step['conclusion']} {duration}ms"
+                events.append((end, number, 1, "Finished", result))
+        # Step times have whole seconds, so steps sharing one keep their order.
+        for at, _, _, verb, detail in sorted(events, key=lambda e: (e[0], e[1], e[2])):
+            local = at.astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+            line = " ".join(f"{verb} building {self.label} {detail}".split())
+            print(f"{local} - {line}\n", end="", flush=True)
+
+
+def serve(runner_id, listener, job):
     global online_since
     endpoint = f"orgs/{ORG}/actions/runners/{runner_id}"
     advertised = False
@@ -200,6 +313,8 @@ def serve(runner_id, listener):
             runner = api(endpoint)
             online = runner["status"] == "online"
             busy = runner["busy"]
+            if busy:
+                job.start()
             if online:
                 last_online = time.monotonic()
             elif time.monotonic() - last_online > 180 and not busy:
@@ -239,6 +354,7 @@ def serve(runner_id, listener):
 def cycle(group):
     vm = "mac-relay-" + uuid.uuid4().hex[:12]
     host = listener = runner_id = None
+    job = JobLog(vm)
     endpoint = f"orgs/{ORG}/actions/runners"
     report("Starting disposable Mac")
     try:
@@ -267,6 +383,7 @@ def cycle(group):
         runner_id = jit["runner"]["id"]
         guest = (
             'export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"; '
+            'export ACTIONS_RUNNER_HOOK_JOB_STARTED="$HOME/relay-job-started.sh"; '
             'cd "$HOME/relay" && read -r config && exec ./run.sh --jitconfig "$config"'
         )
         listener = sp.Popen(
@@ -276,8 +393,12 @@ def cycle(group):
         )
         with listener.stdin:
             listener.stdin.write(jit["encoded_jit_config"].encode() + b"\n")
-        return serve(runner_id, listener)
+        completed = serve(runner_id, listener, job)
+        if completed:
+            job.start()  # A short job can finish between polls.
+        return completed
     finally:
+        job.ended.set()
         if runner_id:
             try:
                 sp.run(
@@ -356,7 +477,11 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         signal.signal(signal.SIGINT, stop)
         signal.signal(signal.SIGTERM, stop)
-        supervise(args.group, args.once)
+        try:
+            supervise(args.group, args.once)
+        finally:
+            for thread in followers:
+                thread.join(timeout=15)
         report("Paused")
 
 

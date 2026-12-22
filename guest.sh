@@ -20,6 +20,13 @@ sudo -n /bin/launchctl bootout system/com.openssh.sshd || true
   echo 'block drop out quick inet to { 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 }'
 } | sudo -n pfctl -f -
 sudo -n pfctl -E
+# Tell the controller which run this VM serves. A failing hook would fail the job.
+cat > "$HOME/relay-job-started.sh" <<'HOOK'
+#!/bin/bash
+echo "$GITHUB_REPOSITORY $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT" > "$HOME/relay-job"
+exit 0
+HOOK
+chmod +x "$HOME/relay-job-started.sh"
 mkdir -p "$HOME/relay"
 cd "$HOME/relay"
 archive=actions-runner-osx-arm64-2.339.1.tar.gz
