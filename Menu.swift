@@ -1,7 +1,8 @@
 import AppKit
+import UserNotifications
 
 @MainActor
-final class RelayMenu: NSObject, NSApplicationDelegate {
+final class RelayMenu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let status = NSMenuItem(title: "Paused", action: nil, keyEquivalent: "")
     private let toggle = NSMenuItem(title: "Enable runner", action: #selector(change), keyEquivalent: "")
@@ -14,6 +15,7 @@ final class RelayMenu: NSObject, NSApplicationDelegate {
     private var activity: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
         let menu = NSMenu()
         menu.addItem(withTitle: "Mac Relay  ·  Open CLI Collective", action: nil, keyEquivalent: "")
         menu.addItem(status)
@@ -58,12 +60,47 @@ final class RelayMenu: NSObject, NSApplicationDelegate {
             pausing = false
             toggle.title = "Enable runner"
             toggle.isEnabled = true
-            show(process.terminationStatus == 0 ? "Paused" : "Runner stopped · open log")
+            let failed = process.terminationStatus != 0
+            show(failed ? "Runner stopped · open log" : "Paused")
+            if failed && !quitting { notifyStopped() }
             if quitting { NSApp.terminate(nil) }
         } else if let text = try? String(contentsOf: folder.appendingPathComponent("status"), encoding: .utf8) {
             show(text)
         }
     }
+
+    private func notifyStopped() {
+        let content = UNMutableNotificationContent()
+        content.title = "Mac Relay stopped"
+        let lines = (try? String(contentsOf: log, encoding: .utf8))?.split(whereSeparator: \.isNewline)
+        content.body = lines?.last.map { String($0.prefix(200)) } ?? "Open the log for details."
+        content.sound = .default
+        let body = content.body
+        let request = UNNotificationRequest(identifier: "stopped", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { @Sendable error in
+            guard let error else { return }
+            NSLog("Could not notify: %@", error.localizedDescription)
+            UNUserNotificationCenter.current().getNotificationSettings { @Sendable settings in
+                NSLog("Notification authorization: %ld", settings.authorizationStatus.rawValue)
+                // Respect an explicit opt-out.
+                if settings.authorizationStatus != .denied { Self.notifyWithScript(body) }
+            }
+        }
+    }
+
+    // macOS can refuse notifications from apps without an Apple-issued signature.
+    nonisolated private static func notifyWithScript(_ body: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", "on run argv",
+                             "-e", "display notification (item 1 of argv) with title \"Mac Relay stopped\"",
+                             "-e", "end run", body]
+        do { try process.run() } catch { NSLog("Could not notify: %@", error.localizedDescription) }
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification) async
+        -> UNNotificationPresentationOptions { [.banner, .list, .sound] }
 
     @objc private func change() {
         if let process = worker {
@@ -73,6 +110,9 @@ final class RelayMenu: NSObject, NSApplicationDelegate {
             toggle.isEnabled = false
             if process.isRunning { process.terminate() }
             return
+        }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { @Sendable _, error in
+            if let error { NSLog("Notifications unavailable: %@", error.localizedDescription) }
         }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

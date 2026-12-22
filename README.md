@@ -31,15 +31,22 @@ the organization Actions variable `MAC_RELAY_ONLINE_AT`. The guest gets a
 single-use registration over stdin. No host directories are shared.
 Logs are in `~/Library/Application Support/Mac Relay/relay.log`.
 
+Failures are retried with increasing delays for about 45 minutes, and the count
+resets after a completed job or 30 minutes online. The app then stops and sends a notification.
+A runner group policy it does not recognize, or a VM it cannot remove, stops it
+immediately.
+
 ## Routing
 
-The runner group allows selected repositories and only the immutable workflow
-revisions listed in `relay.py`. A PR cannot request the local label directly.
+The runner group allows selected repositories and immutable workflow revisions.
+GitHub enforces the exact commits. `relay.py` lists the permitted workflow files
+and refuses a group that names any other file or a revision that is not a full
+commit SHA. A PR cannot request the local label directly.
 The build workflow checks the original event and compares the PR head repository
 with the base repository. It only accepts local work for matching PRs, pushes,
 dispatches, releases, merge groups and schedules. Forks, missing source repositories,
-`pull_request_target`, and other events use GitHub-hosted runners. Keep the
-allowlist in sync with the group when rolling out a reviewed workflow revision.
+`pull_request_target`, and other events use GitHub-hosted runners. To roll
+out a reviewed revision of a listed file, update the group. No app release is needed.
 
 Call this workflow from the consuming repository and define its steps in
 `.github/actions/mac-relay/action.yml` as a composite action. The workflow
