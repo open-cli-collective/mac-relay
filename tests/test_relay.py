@@ -1,4 +1,11 @@
+import calendar
+import contextlib
+from datetime import datetime, timezone
+import io
+from pathlib import Path
 import subprocess
+import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -54,7 +61,7 @@ class Controller(unittest.TestCase):
         ]
         listener = Mock(returncode=0)
         listener.poll.side_effect = [None, None, None, None, 0]
-        relay.serve(42, listener)
+        relay.serve(42, listener, Mock())
         values = [call.args[0] for call in publish.call_args_list]
         self.assertEqual(len(values), 1)
         self.assertGreater(values[0], 0)
@@ -66,7 +73,7 @@ class Controller(unittest.TestCase):
     def test_pause_waits_for_job(self, api, publish, report):
         listener = Mock(returncode=0)
         listener.poll.side_effect = [None, None, 0]
-        relay.serve(42, listener)
+        relay.serve(42, listener, Mock())
         self.assertEqual(listener.wait.call_count, 2)
         publish.assert_called_once_with(0)
 
@@ -175,3 +182,137 @@ class Retries(unittest.TestCase):
         cycle.return_value = False
         relay.supervise(3)
         cycle.assert_called_once_with(3)
+
+
+class Log(unittest.TestCase):
+    def test_every_line_has_local_time(self):
+        script = """
+import subprocess, sys, relay
+with relay.timestamped():
+    print("ours", flush=True)
+    subprocess.run(["sh", "-c", "echo child; echo; echo error >&2; printf partial"])
+    sys.exit(3)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=20,
+            env={"TZ": "Etc/GMT+5"},
+        )
+        self.assertEqual(result.returncode, 3)
+        lines = result.stdout.decode().splitlines()
+        self.assertEqual(
+            [line.split(" - ", 1)[1] for line in lines],
+            ["ours", "child", "error", "partial"],
+        )
+        expected = time.time() - 5 * 3600
+        for line in lines:
+            value = line.split(" - ", 1)[0]
+            self.assertRegex(value, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$")
+            logged = time.strptime(value, "%Y-%m-%dT%H:%M:%S")
+            self.assertLess(abs(calendar.timegm(logged) - expected), 30)
+
+
+def step(number, name, start=None, end=None, conclusion=None):
+    day = "2026-12-22T10:00:"
+    return dict(
+        number=number,
+        name=name,
+        conclusion=conclusion,
+        started_at=start and day + start + "Z",
+        completed_at=end and day + end + "Z",
+    )
+
+
+class Steps(unittest.TestCase):
+    def setUp(self):
+        self.job = relay.JobLog("mac-relay-1")
+        self.job.run = (relay.ORG + "/Retune", "7", "2")
+        self.output = io.StringIO()
+
+    def update(self, status, *steps):
+        job = dict(
+            id=9,
+            runner_name="mac-relay-1",
+            head_branch="fix/x",
+            head_sha="a" * 40,
+            workflow_name="CI",
+            name="rust / build",
+            html_url="https://example.test/job/9",
+            status=status,
+            steps=list(steps),
+        )
+
+        def api(endpoint):
+            if endpoint.endswith("/actions/runs/7"):
+                return dict(pull_requests=[dict(number=192)])
+            if "/attempts/2/jobs" in endpoint:
+                return dict(jobs=[dict(job, id=8, runner_name="other"), job])
+            self.assertTrue(endpoint.endswith("/actions/jobs/9"), endpoint)
+            return job
+
+        with (
+            patch.object(relay, "api", side_effect=api),
+            contextlib.redirect_stdout(self.output),
+        ):
+            return self.job.update()
+
+    def lines(self):
+        prefix = (
+            relay.ORG + "/Retune fix/x PR#192 aaaaaaa [CI: rust / build] "
+            "https://example.test/job/9 "
+        )
+        return [
+            line.split(" - ", 1)[1].replace(prefix, "")
+            for line in self.output.getvalue().splitlines()
+        ]
+
+    def test_logs_each_step_once(self):
+        first = step(1, "Set up job", "01", "03", "success")
+        self.assertFalse(
+            self.update("in_progress", first, step(2, "Test", "03"), step(3, "Later"))
+        )
+        done = step(2, "Test", "03", "09", "failure")
+        skipped = step(3, "Later", "09", "09", "skipped")
+        self.assertTrue(self.update("completed", first, done, skipped))
+        self.assertTrue(self.update("completed", first, done, skipped))
+        self.assertEqual(
+            self.lines(),
+            [
+                "Started building Set up job",
+                "Finished building Set up job success 2000ms",
+                "Started building Test",
+                "Finished building Test failure 6000ms",
+            ],
+        )
+
+    def test_uses_local_step_time(self):
+        self.update("in_progress", step(1, "Set up job", "01"))
+        expected = datetime(2026, 12, 22, 10, 0, 1, tzinfo=timezone.utc).astimezone()
+        self.assertTrue(
+            self.output.getvalue().startswith(
+                expected.strftime("%Y-%m-%dT%H:%M:%S") + " - Started building "
+            )
+        )
+
+    @patch("threading.Thread")
+    def test_rejects_unexpected_run(self, thread):
+        for data in [b"", b"other/x 1 1\n", b"open-cli-collective/../x 1 1\n"]:
+            job = relay.JobLog("vm")
+            with patch.object(relay, "command", return_value=data):
+                job.start()
+            self.assertIsNone(job.run)
+        thread.assert_not_called()
+
+    def test_status_updates_without_repeating_the_log(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(relay, "HOME", Path(folder)),
+            patch.object(relay, "last_report", None),
+            contextlib.redirect_stdout(self.output),
+        ):
+            for message in ["Ready", "Ready", "Building · x", "Building · x", "Ready"]:
+                relay.report(message)
+                self.assertEqual((Path(folder) / "status").read_text(), message)
+        self.assertEqual(self.output.getvalue(), "Ready\nReady\n")
