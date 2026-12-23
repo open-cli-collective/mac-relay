@@ -15,7 +15,7 @@ destination="$app"
 app="$stage/Mac Relay.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 swiftc -target arm64-apple-macos13.0 -swift-version 6 -O Menu.swift -o "$app/Contents/MacOS/MacRelay"
-cp relay.py guest.sh "$app/Contents/Resources/"
+cp relay.py guest.sh image.sh "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

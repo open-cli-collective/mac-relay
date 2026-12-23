@@ -2,7 +2,10 @@ import calendar
 import contextlib
 from datetime import datetime, timezone
 import io
+import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -79,10 +82,11 @@ class Controller(unittest.TestCase):
 
     @patch.object(relay, "report")
     @patch.object(relay, "publish")
+    @patch.object(relay, "sweep")
     @patch.object(relay, "boot")
     @patch.object(relay, "command", side_effect=subprocess.TimeoutExpired("guest", 1))
     @patch("subprocess.run")
-    def test_disposes_failed_guest(self, run, command, boot, publish, report):
+    def test_disposes_failed_guest(self, run, command, boot, sweep, publish, report):
         boot.return_value.poll.return_value = None
         with self.assertRaises(subprocess.TimeoutExpired):
             relay.cycle(3)
@@ -182,6 +186,101 @@ class Retries(unittest.TestCase):
         cycle.return_value = False
         relay.supervise(3)
         cycle.assert_called_once_with(3)
+
+
+class Leftovers(unittest.TestCase):
+    name = "mac-relay-0123456789ab"
+
+    def sweep(self, vms, busy=None, delete=None):
+        """Run a sweep. busy is None when GitHub no longer lists the runner."""
+        calls = []
+
+        def command(*args, **_):
+            if args[:2] == ("tart", "list"):
+                return json.dumps(
+                    [dict(Name=n, Running=running) for n, running in vms]
+                ).encode()
+            calls.append(args)
+            if args[:2] == ("gh", "api") and (busy or delete):
+                raise subprocess.CalledProcessError(1, args)
+            if args[:2] == ("tart", "delete") and delete is False:
+                raise subprocess.CalledProcessError(1, args)
+            return b""
+
+        def api(endpoint):
+            if "?name=" in endpoint:
+                found = [] if busy is None else [dict(id=5, name=self.name)]
+                return dict(runners=found + [dict(id=6, name=self.name + "x")])
+            self.assertTrue(endpoint.endswith("/runners/5"), endpoint)
+            return dict(busy=busy)
+
+        with (
+            patch.object(relay, "command", side_effect=command),
+            patch.object(relay, "api", side_effect=api),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            relay.sweep()
+        return [(c[0], c[1]) if c[0] == "tart" else (c[0], c[-1]) for c in calls]
+
+    def test_ignores_other_vms(self):
+        names = ["mac-relay-base", "mac-relay-base-next", "mine", self.name + "-x"]
+        self.assertEqual(self.sweep([(n, True) for n in names]), [])
+
+    def test_unregisters_before_removing(self):
+        calls = self.sweep([(self.name, True)], busy=False)
+        endpoint = f"orgs/{relay.ORG}/actions/runners/5"
+        self.assertEqual(calls, [("gh", endpoint), ("tart", "stop"), ("tart", "delete")])
+
+    def test_removes_stopped_vm(self):
+        self.assertEqual(self.sweep([(self.name, False)]), [("tart", "delete")])
+
+    def test_leaves_a_busy_vm(self):
+        self.assertEqual([c[0] for c in self.sweep([(self.name, True)], busy=True)], ["gh"])
+
+    def test_unknown_state_is_not_removed(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.sweep([(self.name, True)], busy=False, delete=True)
+
+    def test_failed_removal_is_fatal(self):
+        with self.assertRaises(relay.FatalError):
+            self.sweep([(self.name, False)], delete=False)
+
+
+class Isolation(unittest.TestCase):
+    def check(self, uid, mode):
+        info = os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+        with (
+            patch("shutil.which", return_value="/x/softnet"),
+            patch("os.stat", return_value=info),
+        ):
+            return relay.isolation()
+
+    def test_needs_setuid_root(self):
+        setuid = stat.S_IFREG | stat.S_ISUID | 0o755
+        self.assertEqual(self.check(0, setuid), relay.SOFTNET)
+        self.assertEqual(self.check(501, setuid), ())
+        self.assertEqual(self.check(0, stat.S_IFREG | 0o755), ())
+        with patch("shutil.which", return_value=None):
+            self.assertEqual(relay.isolation(), ())
+
+
+class Lifetime(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(setattr, relay, "stopping", False)
+
+    def test_stops_when_the_app_is_gone(self):
+        with patch("os.getppid", side_effect=[7, 1]), patch("time.sleep"):
+            relay.watch_parent(7)
+        self.assertTrue(relay.stopping)
+
+    @patch.object(relay, "report")
+    @patch("time.sleep")
+    def test_waits_for_the_previous_supervisor(self, sleep, report):
+        with patch("fcntl.flock", side_effect=[BlockingIOError, None]):
+            self.assertTrue(relay.acquire(Mock()))
+        sleep.side_effect = relay.stop
+        with patch("fcntl.flock", side_effect=BlockingIOError):
+            self.assertFalse(relay.acquire(Mock()))
 
 
 class Log(unittest.TestCase):
