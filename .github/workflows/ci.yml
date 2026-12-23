@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - run: python3 -m unittest discover -s tests
-      - run: shellcheck build.sh package.sh guest.sh
+      - run: shellcheck build.sh package.sh guest.sh image.sh
   mac:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     uses: open-cli-collective/mac-relay/.github/workflows/build.yml@a7b2aa268a019092782bf5559c5aa0e85e011e23

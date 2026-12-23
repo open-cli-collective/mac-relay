@@ -14,35 +14,51 @@ image and runner checksum as upstream security updates become available.
 ```sh
 brew install --cask open-cli-collective/tap/mac-relay
 brew install openai/tools/tart
-tart clone ghcr.io/cirruslabs/macos-sequoia-base@sha256:9221c8e58f8c16d20571fd17ea6ede7655cfb0256a9a5efc947bf81280949738 mac-relay-base
 gh auth status
+"/Applications/Mac Relay.app/Contents/Resources/image.sh"
 open -a "Mac Relay"
 ```
 
-Jobs only have the tools in `mac-relay-base`. Some repositories test with Chrome,
-which the upstream image lacks. Install it once, before enabling the runner:
+`image.sh` builds `mac-relay-base` from the pinned upstream image and adds the
+tools jobs share, currently Chrome. It prepares a clone the way the runner does,
+renders a page in Chrome, then replaces the old image. A failed build leaves the old
+image in place. Run it again to refresh Chrome, even while the runner is on. A Mac can
+run two macOS VMs at once, so the build uses the second slot. To move to a
+newer upstream image, review it and update the digest in `image.sh`, or pass
+one as an argument to try it.
+
+### Block access to your network
+
+The VM's own firewall blocks private networks, but a job is an administrator in
+the VM and can turn it off. [Softnet](https://github.com/openai/softnet), installed
+with Tart, enforces the same limits on the host. It needs root to start and drops
+that privilege once the network is up:
 
 ```sh
-tart run --no-graphics mac-relay-base &
-tart exec mac-relay-base /opt/homebrew/bin/brew install --cask google-chrome
-tart exec mac-relay-base /bin/bash -c 'sync; sudo -n /sbin/shutdown -h now'
+softnet=$(readlink -f /opt/homebrew/bin/softnet)
+sudo chown root "$softnet"
+sudo chmod u+s "$softnet"
 ```
 
-Wait a few seconds after the first command for the VM to start. To change the image
-later, clone it, update and test the clone, then swap the two with `tart rename`.
-Every job still gets a fresh clone. Repeat these steps after refreshing the upstream image.
+Upgrading Softnet clears this. The status then reads **Softnet off**, the runner
+keeps working with the VM's firewall alone, and you need to run the commands again.
 
-The app launches paused. Click the circle in the menu bar and choose
+### Turn it on
+
+Click the circle in the menu bar and choose
 **Enable runner**. Wait for **Ready** before pushing. **Finish job and pause**
 withdraws the idle signal and lets a job finish. Allow about two minutes for
 an idle worker to shut down, including a grace period for work already routed.
-Quit follows the same drain path. The app requests wakefulness during builds,
+Quit follows the same drain path. Choose
+**Open at login** to start the app after a restart. It resumes if the runner was on when
+the app last closed, and stays paused if you paused it. The app requests wakefulness during builds,
 but closing the lid or losing connectivity can still interrupt a job.
 
 The host uses the signed-in `gh` identity for organization runner management and
 the organization Actions variable `MAC_RELAY_ONLINE_AT`. The guest gets a
 single-use registration over stdin. No host directories are shared.
-Logs are in `~/Library/Application Support/Mac Relay/relay.log`. Each line starts
+Logs are in `~/Library/Application Support/Mac Relay/relay.log`. Enabling the runner
+starts a new log and keeps the last five as `relay.1.log` (newest) to `relay.5.log`. Each line starts
 with the local time, such as `2026-12-22T05:29:32`. Each build step logs its start
 and finish with the repository, branch, pull request, commit, job, Actions URL,
 result and duration. These lines use GitHub's step times and can appear up to a
@@ -93,7 +109,8 @@ before registration and verifies the runner archive checksum. An administrator
 inside the VM can change guest firewall rules, so only run trusted repository
 branches and protect release credentials with environment gates. A runner serves
 one job. The controller deletes the clone after the job and boots a fresh clone.
-After a host crash, inspect `tart list` for abandoned `mac-relay-<suffix>` clones.
+After a crash, the next start removes abandoned `mac-relay-<suffix>` clones. It leaves
+one that is still running a job and checks again before the next VM.
 Only change `mac-relay-base` to add shared tools, and never run jobs in it.
 
 ## Apple Silicon releases
@@ -106,7 +123,7 @@ install or bundled Python interpreter.
 For a local packaging check, run `./build.sh 0.1.0` and `bash package.sh`.
 The ad-hoc signed test ZIP and SHA-256 file are under `.build/dist`.
 The package check extracts the ZIP, verifies the signature and requires an
-arm64-only executable and both helper scripts.
+arm64-only executable and the helper scripts.
 
 A `vMAJOR.MINOR.PATCH` tag on a commit reachable from main triggers the
 release workflow. The relay can compile the app. A GitHub-hosted Mac signs
@@ -132,7 +149,7 @@ Building from source requires Swift 6.
 
 ```sh
 python3 -m unittest discover -s tests
-shellcheck build.sh package.sh guest.sh
+shellcheck build.sh package.sh guest.sh image.sh
 actionlint
 ./build.sh
 ```

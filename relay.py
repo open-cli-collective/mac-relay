@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
+import stat
 import subprocess as sp
 import sys
 import threading
@@ -30,6 +32,13 @@ WORKFLOWS = {
 RETRY_DELAYS = (30, 60, 120, 240, 480, 900, 900)
 # Time online that shows a runner works, so earlier failures no longer count.
 HEALTHY_SECONDS = 1800
+LEFTOVER = re.compile(r"mac-relay-[0-9a-f]{12}")
+# Beyond Softnet's default ban on private addresses, only DNS may reach this Mac.
+SOFTNET = (
+    "--net-softnet",
+    "--net-softnet-block=@host",
+    "--net-softnet-allow=out proto udp @host port 53,out proto tcp @host port 53",
+)
 STAMPED = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d - ")
 stopping = False
 online_since = None
@@ -164,12 +173,63 @@ def discard(vm, host):
         raise FatalError(f"Could not remove {vm}: {describe(exc)}") from exc
 
 
-def boot(vm):
+def isolation():
+    """Filter the VM's traffic on this Mac, where a job cannot change the rules."""
+    path = shutil.which("softnet")
+    if path:
+        info = os.stat(path)
+        if info.st_uid == 0 and info.st_mode & stat.S_ISUID:
+            return SOFTNET
+    return ()
+
+
+def release(name):
+    """Unregister a leftover runner. GitHub refuses while it is running a job."""
+    endpoint = f"orgs/{ORG}/actions/runners"
+    for runner in api(f"{endpoint}?name={name}")["runners"]:
+        if runner["name"] != name:
+            continue
+        try:
+            command("gh", "api", "-X", "DELETE", f"{endpoint}/{runner['id']}")
+        except sp.CalledProcessError:
+            if api(f"{endpoint}/{runner['id']}")["busy"]:
+                return False
+            raise
+    return True
+
+
+def sweep():
+    """Remove VMs left by a crash. The lock means no other supervisor owns them."""
+    for vm in json.loads(command("tart", "list", "--source", "local", "--format", "json")):
+        name = vm["Name"]
+        if not LEFTOVER.fullmatch(name):
+            continue
+        if not release(name):
+            print(f"Leaving {name} to finish its job", flush=True)
+            continue
+        print(f"Removing leftover {name}", flush=True)
+        try:
+            if vm["Running"]:
+                command("tart", "stop", "--timeout", "8", name)
+            command("tart", "delete", name)
+        except (OSError, sp.SubprocessError) as exc:
+            raise FatalError(f"Could not remove {name}: {describe(exc)}") from exc
+
+
+def boot(vm, network=()):
     command("tart", "clone", "mac-relay-base", vm, timeout=180)
     try:
         command("tart", "set", vm, "--cpu", "6", "--memory", "12288")
         proc = sp.Popen(
-            ["tart", "run", "--no-graphics", "--no-clipboard", "--no-audio", vm]
+            [
+                "tart",
+                "run",
+                "--no-graphics",
+                "--no-clipboard",
+                "--no-audio",
+                *network,
+                vm,
+            ]
         )
     except BaseException:
         sp.run(["tart", "delete", vm])
@@ -298,7 +358,7 @@ class JobLog:
             print(f"{local} - {line}\n", end="", flush=True)
 
 
-def serve(runner_id, listener, job):
+def serve(runner_id, listener, job, ready="Ready · macOS 15 arm64"):
     global online_since
     endpoint = f"orgs/{ORG}/actions/runners/{runner_id}"
     advertised = False
@@ -328,7 +388,7 @@ def serve(runner_id, listener, job):
                     if online_since is None:
                         online_since = time.monotonic()
                     next_update = time.monotonic() + 30
-                report("Building · " + ORG if busy else "Ready · macOS 15 arm64")
+                report("Building · " + ORG if busy else ready)
             elif advertised or stopping:
                 if advertised or next_update == 0:
                     publish(0)
@@ -356,9 +416,15 @@ def cycle(group):
     host = listener = runner_id = None
     job = JobLog(vm)
     endpoint = f"orgs/{ORG}/actions/runners"
+    network = isolation()
+    ready = "Ready · macOS 15 arm64"
+    if not network:
+        ready += " · Softnet off"
+        print("Softnet is not set up. Only the VM's own firewall is active.", flush=True)
+    sweep()
     report("Starting disposable Mac")
     try:
-        host = boot(vm)
+        host = boot(vm, network)
         report("Preparing macOS tools")
         command(
             "tart",
@@ -393,7 +459,7 @@ def cycle(group):
         )
         with listener.stdin:
             listener.stdin.write(jit["encoded_jit_config"].encode() + b"\n")
-        completed = serve(runner_id, listener, job)
+        completed = serve(runner_id, listener, job, ready)
         if completed:
             job.start()  # A short job can finish between polls.
         return completed
@@ -467,16 +533,37 @@ def supervise(group, once=False):
         withdraw()
 
 
+def watch_parent(parent):
+    # Without the app there is no way to pause, so finish assigned work and stop.
+    while os.getppid() == parent:
+        time.sleep(2)
+    stop()
+
+
+def acquire(lock):
+    """Wait for an earlier supervisor to finish. False if paused first."""
+    while not stopping:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            report("Waiting for the previous runner to finish")
+            time.sleep(2)
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--group", default=3, type=int)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    threading.Thread(target=watch_parent, args=(os.getppid(),), daemon=True).start()
     with (HOME / "lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        signal.signal(signal.SIGINT, stop)
-        signal.signal(signal.SIGTERM, stop)
+        if not acquire(lock):
+            return
         try:
             supervise(args.group, args.once)
         finally:
