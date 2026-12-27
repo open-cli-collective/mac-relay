@@ -18,7 +18,7 @@ permissions:
   contents: read
 jobs:
   route:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 3
     permissions: {}
     outputs:
@@ -56,7 +56,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: ./.github/actions/mac-relay
+      - name: Check and build
+        uses: ./.github/actions/mac-relay
         with:
           task: ${{ inputs.task }}
           parameters: ${{ inputs.parameters }}
