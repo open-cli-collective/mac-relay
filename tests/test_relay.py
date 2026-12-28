@@ -208,6 +208,15 @@ class Retries(unittest.TestCase):
         self.assertEqual(wait.call_count, failures)
         self.assertEqual([c.args[0] for c in pause.call_args_list], [30])
 
+    def test_failure_while_pausing_is_a_pause(
+        self, cycle, check, pause, publish, report
+    ):
+        cycle.side_effect = self.error
+        self.addCleanup(setattr, relay, "stopping", False)
+        relay.stopping = True
+        relay.supervise(3)
+        pause.assert_not_called()
+
     def test_fatal_is_not_retried(self, cycle, check, pause, publish, report):
         check.side_effect = relay.FatalError("policy")
         with self.assertRaises(relay.FatalError):
@@ -309,6 +318,27 @@ class Isolation(unittest.TestCase):
             self.assertEqual(relay.isolation(), ())
 
 
+@unittest.skipUnless(sys.platform == "darwin", "Darwin notifications")
+class Signal(unittest.TestCase):
+    def test_other_processes_see_heavy_work(self):
+        def read():
+            args = ["notifyutil", "-g", relay.SIGNAL.decode()]
+            return subprocess.run(args, capture_output=True, text=True).stdout.split()[-1]
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(relay, "HOME", Path(folder)),
+            patch.object(relay, "SIGNAL", b"org.open-cli-collective.mac-relay.test"),
+            patch.object(relay, "signal_token", None),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            seen = []
+            for message in ["Starting", "Ready", "Building", "Reconnecting", "Paused"]:
+                relay.report(message)
+                seen.append(read())
+        self.assertEqual(seen, ["1", "0", "1", "1", "0"])
+
+
 class Lifetime(unittest.TestCase):
     def setUp(self):
         self.addCleanup(setattr, relay, "stopping", False)
@@ -395,6 +425,9 @@ class Steps(unittest.TestCase):
             name="rust / build",
             html_url="https://example.test/job/9",
             status=status,
+            conclusion="failure",
+            started_at="2026-12-22T10:00:01Z",
+            completed_at="2026-12-22T10:01:09Z",
             steps=list(steps),
         )
 
@@ -418,7 +451,7 @@ class Steps(unittest.TestCase):
             "https://example.test/job/9 "
         )
         return [
-            line.split(" - ", 1)[1].replace(prefix, "")
+            line.split(" - ", 1)[-1].replace(prefix, "")
             for line in self.output.getvalue().splitlines()
         ]
 
@@ -438,6 +471,7 @@ class Steps(unittest.TestCase):
                 "Finished building Set up job success 2000ms",
                 "Started building Test",
                 "Finished building Test failure 6000ms",
+                "Finished job failure 68s",
             ],
         )
 
