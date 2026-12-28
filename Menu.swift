@@ -1,14 +1,17 @@
 import AppKit
+import ServiceManagement
 import UserNotifications
 
 @MainActor
-final class RelayMenu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+final class RelayMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let status = NSMenuItem(title: "Paused", action: nil, keyEquivalent: "")
     private let toggle = NSMenuItem(title: "Enable runner", action: #selector(change), keyEquivalent: "")
+    private let login = NSMenuItem(title: "Open at login", action: #selector(changeLogin), keyEquivalent: "")
     private let folder = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Mac Relay")
     private var log: URL { folder.appendingPathComponent("relay.log") }
+    private let logsKept = 5
     private var worker: Process?
     private var pausing = false
     private var quitting = false
@@ -21,6 +24,7 @@ final class RelayMenu: NSObject, NSApplicationDelegate, UNUserNotificationCenter
         menu.addItem(status)
         menu.addItem(.separator())
         menu.addItem(toggle)
+        menu.addItem(login)
         menu.addItem(withTitle: "View runners", action: #selector(actions), keyEquivalent: "")
         menu.addItem(withTitle: "Open log", action: #selector(openLog), keyEquivalent: "")
         menu.addItem(.separator())
@@ -30,9 +34,15 @@ final class RelayMenu: NSObject, NSApplicationDelegate, UNUserNotificationCenter
             entry.target = self
             entry.isEnabled = entry.action != nil
         }
+        menu.delegate = self
         item.menu = menu
         show("Paused")
-        if CommandLine.arguments.contains("--enable") { change() }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        // Resume after a restart or crash. Only an explicit pause clears this.
+        if CommandLine.arguments.contains("--enable") || UserDefaults.standard.bool(forKey: "enabled") {
+            change()
+        }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             Task { @MainActor in self.refresh() }
         }
@@ -67,6 +77,17 @@ final class RelayMenu: NSObject, NSApplicationDelegate, UNUserNotificationCenter
         } else if let text = try? String(contentsOf: folder.appendingPathComponent("status"), encoding: .utf8) {
             show(text)
         }
+    }
+
+    // Runs before the lid or the Apple menu puts the Mac to sleep, which waits for this to
+    // return (up to 30 seconds). An idle runner uses that time to leave GitHub.
+    @objc private func willSleep() {
+        let file = folder.appendingPathComponent("status")
+        func ready() -> Bool { (try? String(contentsOf: file, encoding: .utf8))?.hasPrefix("Ready") ?? false }
+        guard let process = worker, process.isRunning, ready() else { return }
+        kill(process.processIdentifier, SIGUSR1)
+        let late = Date().addingTimeInterval(15)
+        while ready() && process.isRunning && Date() < late { usleep(100_000) }
     }
 
     private func notifyStopped() {
@@ -108,9 +129,11 @@ final class RelayMenu: NSObject, NSApplicationDelegate, UNUserNotificationCenter
         if let process = worker {
             guard !pausing else { return }
             pausing = true
+            if !quitting { UserDefaults.standard.set(false, forKey: "enabled") }
             toggle.title = "Pausing…"
             toggle.isEnabled = false
-            if process.isRunning { process.terminate() }
+            // terminate() would also stop the VM and the job in it.
+            if process.isRunning { kill(process.processIdentifier, SIGTERM) }
             return
         }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { @Sendable _, error in
@@ -119,7 +142,7 @@ final class RelayMenu: NSObject, NSApplicationDelegate, UNUserNotificationCenter
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try "Starting…".write(to: folder.appendingPathComponent("status"), atomically: true, encoding: .utf8)
-            try Data().write(to: log)
+            try rotateLogs()
             let output = try FileHandle(forWritingTo: log)
             defer { try? output.close() }
             let process = Process()
@@ -132,10 +155,47 @@ final class RelayMenu: NSObject, NSApplicationDelegate, UNUserNotificationCenter
             process.standardError = output
             try process.run()
             worker = process
+            UserDefaults.standard.set(true, forKey: "enabled")
             toggle.title = "Finish job and pause"
             refresh()
         } catch {
             show("Could not start runner")
+            NSAlert(error: error).runModal()
+        }
+    }
+
+    // Keep earlier runs as relay.1.log (newest) onwards.
+    private func rotateLogs() throws {
+        let files = FileManager.default
+        func old(_ number: Int) -> URL { folder.appendingPathComponent("relay.\(number).log") }
+        let size = (try? files.attributesOfItem(atPath: log.path)[.size] as? Int) ?? 0
+        if size > 0 {
+            try? files.removeItem(at: old(logsKept))
+            for number in stride(from: logsKept - 1, to: 0, by: -1)
+            where files.fileExists(atPath: old(number).path) {
+                try files.moveItem(at: old(number), to: old(number + 1))
+            }
+            try files.moveItem(at: log, to: old(1))
+        }
+        try Data().write(to: log)
+    }
+
+    // The setting can also be changed in System Settings.
+    func menuWillOpen(_ menu: NSMenu) {
+        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    @objc private func changeLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+                if SMAppService.mainApp.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+            }
+        } catch {
             NSAlert(error: error).runModal()
         }
     }

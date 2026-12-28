@@ -15,6 +15,7 @@ codesign --verify --deep --strict "$bundle"
 test "$(lipo -archs "$bundle/Contents/MacOS/MacRelay")" = arm64
 test -f "$bundle/Contents/Resources/relay.py"
 test -f "$bundle/Contents/Resources/guest.sh"
+test -x "$bundle/Contents/Resources/image.sh"
 mv "$stage/$name" ".build/dist/$name"
 cd .build/dist
 shasum -a 256 "$name" > "$name.sha256"
