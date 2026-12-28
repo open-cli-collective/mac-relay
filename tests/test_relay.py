@@ -23,6 +23,12 @@ GROUP = dict(
 )
 
 
+def setUpModule():
+    patcher = patch.object(relay, "awake", return_value=True)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 class Controller(unittest.TestCase):
     def test_scope(self):
         for changes in [
@@ -78,6 +84,37 @@ class Controller(unittest.TestCase):
         listener.poll.side_effect = [None, None, 0]
         relay.serve(42, listener, Mock())
         self.assertEqual(listener.wait.call_count, 2)
+        publish.assert_called_once_with(0)
+
+    @patch.object(relay, "report")
+    @patch.object(relay, "publish")
+    @patch.object(relay, "release")
+    @patch.object(relay, "awake", return_value=False)
+    @patch.object(relay, "api")
+    def test_sleep_takes_an_idle_runner_offline(
+        self, api, awake, release, publish, report
+    ):
+        api.return_value = dict(name="vm", status="online", busy=False)
+        listener = Mock()
+        listener.poll.return_value = None
+        # A job arrives before the first removal, so GitHub refuses it.
+        release.side_effect = [False, True]
+        with self.assertRaises(relay.Asleep):
+            relay.serve(42, listener, Mock())
+        self.assertEqual({c.args[0] for c in publish.call_args_list}, {0})
+        self.assertEqual(release.call_count, 2)
+        report.assert_called_with(relay.ASLEEP)
+
+    @patch.object(relay, "report")
+    @patch.object(relay, "publish")
+    @patch.object(relay, "release")
+    @patch.object(relay, "awake", return_value=False)
+    @patch.object(relay, "api", return_value=dict(name="vm", status="online", busy=True))
+    def test_sleep_keeps_a_running_job(self, api, awake, release, publish, report):
+        listener = Mock(returncode=0)
+        listener.poll.side_effect = [None, None, 0]
+        self.assertTrue(relay.serve(42, listener, Mock()))
+        release.assert_not_called()
         publish.assert_called_once_with(0)
 
     @patch.object(relay, "report")
@@ -162,6 +199,14 @@ class Retries(unittest.TestCase):
         cycle.side_effect = [self.error, True, self.error, False]
         relay.supervise(3)
         self.assertEqual([c.args[0] for c in pause.call_args_list], [30, 30])
+
+    def test_sleep_is_not_a_failure(self, cycle, check, pause, publish, report):
+        failures = len(relay.RETRY_DELAYS) + 2
+        cycle.side_effect = [relay.Asleep()] * failures + [self.error, False]
+        with patch.object(relay, "wait_until_awake") as wait:
+            relay.supervise(3)
+        self.assertEqual(wait.call_count, failures)
+        self.assertEqual([c.args[0] for c in pause.call_args_list], [30])
 
     def test_fatal_is_not_retried(self, cycle, check, pause, publish, report):
         check.side_effect = relay.FatalError("policy")
@@ -272,6 +317,16 @@ class Lifetime(unittest.TestCase):
         with patch("os.getppid", side_effect=[7, 1]), patch("time.sleep"):
             relay.watch_parent(7)
         self.assertTrue(relay.stopping)
+
+    @patch("time.sleep")
+    def test_returns_after_a_steady_wake(self, sleep):
+        self.addCleanup(setattr, relay, "sleeping", False)
+        relay.sleep_soon()
+        states = [True] * 5 + [False] + [True] * 15
+        with patch.object(relay, "awake", side_effect=states) as awake:
+            relay.wait_until_awake()
+        self.assertEqual(awake.call_count, len(states))
+        self.assertFalse(relay.sleeping)
 
     @patch.object(relay, "report")
     @patch("time.sleep")

@@ -110,6 +110,11 @@ before registration and verifies the runner archive checksum. An administrator
 inside the VM can change guest firewall rules, so only run trusted repository
 branches and protect release credentials with environment gates. A runner serves
 one job. The controller deletes the clone after the job and boots a fresh clone.
+When the Mac goes to sleep, an idle runner leaves GitHub first, and jobs run on hosted
+macOS until the Mac has been awake for 30 seconds. A job already running when you close the
+lid usually fails. Pause first and wait for it to finish. With an external display, the Mac
+can stay awake with the lid closed, and the runner keeps working.
+
 After a crash, the next start removes abandoned `mac-relay-<suffix>` clones. It leaves
 one that is still running a job and checks again before the next VM.
 Only change `mac-relay-base` to add shared tools, and never run jobs in it.

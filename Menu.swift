@@ -37,6 +37,8 @@ final class RelayMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         menu.delegate = self
         item.menu = menu
         show("Paused")
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
         // Resume after a restart or crash. Only an explicit pause clears this.
         if CommandLine.arguments.contains("--enable") || UserDefaults.standard.bool(forKey: "enabled") {
             change()
@@ -75,6 +77,17 @@ final class RelayMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         } else if let text = try? String(contentsOf: folder.appendingPathComponent("status"), encoding: .utf8) {
             show(text)
         }
+    }
+
+    // Runs before the lid or the Apple menu puts the Mac to sleep, which waits for this to
+    // return (up to 30 seconds). An idle runner uses that time to leave GitHub.
+    @objc private func willSleep() {
+        let file = folder.appendingPathComponent("status")
+        func ready() -> Bool { (try? String(contentsOf: file, encoding: .utf8))?.hasPrefix("Ready") ?? false }
+        guard let process = worker, process.isRunning, ready() else { return }
+        kill(process.processIdentifier, SIGUSR1)
+        let late = Date().addingTimeInterval(15)
+        while ready() && process.isRunning && Date() < late { usleep(100_000) }
     }
 
     private func notifyStopped() {
@@ -119,7 +132,8 @@ final class RelayMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
             if !quitting { UserDefaults.standard.set(false, forKey: "enabled") }
             toggle.title = "Pausing…"
             toggle.isEnabled = false
-            if process.isRunning { process.terminate() }
+            // terminate() would also stop the VM and the job in it.
+            if process.isRunning { kill(process.processIdentifier, SIGTERM) }
             return
         }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { @Sendable _, error in

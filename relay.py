@@ -41,9 +41,17 @@ SOFTNET = (
 )
 STAMPED = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d - ")
 stopping = False
+sleeping = False
 online_since = None
 last_report = None
 followers = []
+
+
+ASLEEP = "Asleep · jobs run on GitHub"
+
+
+class Asleep(Exception):
+    """The Mac is going to sleep and no job is running."""
 
 
 class FatalError(RuntimeError):
@@ -90,6 +98,20 @@ def timestamped():
 def stop(*_):
     global stopping
     stopping = True
+
+
+def sleep_soon(*_):
+    global sleeping
+    sleeping = True
+
+
+def awake():
+    """False in the short background wakes of a sleeping Mac, when the display is off."""
+    try:
+        state = command("pmset", "-g", "systemstate", timeout=5)
+    except (OSError, sp.SubprocessError):
+        return True
+    return b"Capabilities" not in state or b"Graphics" in state
 
 
 def report(message):
@@ -373,15 +395,24 @@ def serve(runner_id, listener, job, ready="Ready · macOS 15 arm64"):
             runner = api(endpoint)
             online = runner["status"] == "online"
             busy = runner["busy"]
+            asleep = sleeping or not awake()
             if busy:
                 job.start()
+            elif asleep and not stopping:
+                publish(0)
+                advertised = False
+                next_update = 0
+                # False if a job arrived in the meantime.
+                if release(runner["name"]):
+                    report(ASLEEP)
+                    raise Asleep
             if online:
                 last_online = time.monotonic()
             elif time.monotonic() - last_online > 180 and not busy:
                 raise RuntimeError("Runner lost connection")
             # The heartbeat represents the supervisor, including a busy VM.
             # Additional jobs queue for a new one-job registration.
-            if online and not stopping:
+            if online and not stopping and not asleep:
                 if time.monotonic() >= next_update:
                     publish(int(time.time()))
                     advertised = True
@@ -389,7 +420,7 @@ def serve(runner_id, listener, job, ready="Ready · macOS 15 arm64"):
                         online_since = time.monotonic()
                     next_update = time.monotonic() + 30
                 report("Building · " + ORG if busy else ready)
-            elif advertised or stopping:
+            elif advertised or stopping or asleep:
                 if advertised or next_update == 0:
                     publish(0)
                     advertised = False
@@ -402,10 +433,13 @@ def serve(runner_id, listener, job, ready="Ready · macOS 15 arm64"):
             # An expired heartbeat routes new work to hosted macOS. Never
             # tear down a possibly busy VM just because the API is unavailable.
             report("Reconnecting to GitHub")
-        try:
-            listener.wait(timeout=10)
-        except sp.TimeoutExpired:
-            pass
+        for _ in range(10):
+            try:
+                listener.wait(timeout=1)
+                break
+            except sp.TimeoutExpired:
+                if sleeping and not busy:
+                    break
     if listener.returncode:
         raise RuntimeError(f"Guest runner exited with status {listener.returncode}")
     return True
@@ -422,6 +456,8 @@ def cycle(group):
         ready += " · Softnet off"
         print("Softnet is not set up. Only the VM's own firewall is active.", flush=True)
     sweep()
+    if sleeping or not awake():
+        raise Asleep
     report("Starting disposable Mac")
     try:
         host = boot(vm, network)
@@ -436,6 +472,8 @@ def cycle(group):
             timeout=600,
         )
         check_group(group)
+        if sleeping or not awake():
+            raise Asleep
         report("Connecting to GitHub")
         jit = api(
             endpoint + "/generate-jitconfig",
@@ -489,6 +527,16 @@ def withdraw():
         print("Could not withdraw heartbeat: " + describe(exc), flush=True)
 
 
+def wait_until_awake():
+    """Return once the Mac has stayed awake for 30 seconds, or on pause."""
+    global sleeping
+    steady = 0
+    while steady < 15 and not stopping:
+        steady = 0 if sleeping or not awake() else steady + 1
+        sleeping = False
+        time.sleep(2)
+
+
 def pause_before_retry(seconds):
     deadline = time.monotonic() + seconds
     while not stopping and time.monotonic() < deadline:
@@ -508,6 +556,14 @@ def supervise(group, once=False):
             except FatalError:
                 raise
             except Exception as exc:
+                # Sleep also breaks a VM that is starting. Neither is a failure.
+                if isinstance(exc, Asleep) or not awake():
+                    withdraw()
+                    report(ASLEEP)
+                    wait_until_awake()
+                    if once or stopping:
+                        return
+                    continue
                 healthy = (
                     online_since is not None
                     and time.monotonic() - online_since >= HEALTHY_SECONDS
@@ -560,6 +616,7 @@ def main():
     HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGUSR1, sleep_soon)
     threading.Thread(target=watch_parent, args=(os.getppid(),), daemon=True).start()
     with (HOME / "lock").open("w") as lock:
         if not acquire(lock):
