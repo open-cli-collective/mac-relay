@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import ctypes
 from datetime import datetime
 import fcntl
 import json
@@ -47,6 +48,11 @@ last_report = None
 followers = []
 
 
+# A Darwin notification that any process can read or wait for. Its state is 1
+# during heavy work: a VM starting or a job running.
+SIGNAL = b"org.open-cli-collective.mac-relay.busy"
+BUSY = ("Starting", "Preparing", "Connecting", "Building", "Finishing")
+signal_token = None
 ASLEEP = "Asleep · jobs run on GitHub"
 
 
@@ -114,8 +120,27 @@ def awake():
     return b"Capabilities" not in state or b"Graphics" in state
 
 
+def announce(busy):
+    """Tell other processes, for example ones that measure performance."""
+    global signal_token
+    if sys.platform != "darwin":
+        return
+    lib = ctypes.CDLL(None)
+    if signal_token is None:
+        signal_token = ctypes.c_int()
+        lib.notify_register_check(SIGNAL, ctypes.byref(signal_token))
+    old = ctypes.c_uint64()
+    lib.notify_get_state(signal_token, ctypes.byref(old))
+    if old.value != busy:
+        lib.notify_set_state(signal_token, ctypes.c_uint64(busy))
+        lib.notify_post(SIGNAL)
+
+
 def report(message):
     global last_report
+    # A job goes on while GitHub is unreachable.
+    if not message.startswith("Reconnecting"):
+        announce(message.startswith(BUSY))
     # Builds are logged step by step. The status file still needs every update.
     if message != last_report and not message.startswith("Building"):
         print(message, flush=True)
@@ -291,6 +316,7 @@ class JobLog:
         self.run = self.job = self.label = None
         self.started = set()
         self.finished = set()
+        self.reported = False
         self.ended = threading.Event()
 
     def start(self):
@@ -355,7 +381,14 @@ class JobLog:
         else:
             job = api(f"repos/{repository}/actions/jobs/{self.job}")
         self.log(job["steps"])
-        return job["status"] == "completed"
+        if job["status"] != "completed":
+            return False
+        if not self.reported:
+            self.reported = True
+            took = when(job["completed_at"]) - when(job["started_at"])
+            seconds = round(took.total_seconds())
+            print(f"Finished job {self.label} {job['conclusion']} {seconds}s", flush=True)
+        return True
 
     def log(self, steps):
         events = []
@@ -569,7 +602,11 @@ def supervise(group, once=False):
                     and time.monotonic() - online_since >= HEALTHY_SECONDS
                 )
                 failures = 1 if healthy else failures + 1
-                if once or stopping or failures > len(RETRY_DELAYS):
+                if stopping and not once:
+                    # Paused is what was asked for, also if the last VM failed.
+                    print(describe(exc), flush=True)
+                    return
+                if once or failures > len(RETRY_DELAYS):
                     raise
                 withdraw()
                 delay = RETRY_DELAYS[failures - 1]
@@ -624,6 +661,7 @@ def main():
         try:
             supervise(args.group, args.once)
         finally:
+            announce(False)
             for thread in followers:
                 thread.join(timeout=15)
         report("Paused")

@@ -46,7 +46,7 @@ keeps working with the VM's firewall alone, and you need to run the commands aga
 
 ### Turn it on
 
-Click the circle in the menu bar and choose
+Click the dot in the menu bar and choose
 **Enable runner**. Wait for **Ready** before pushing. **Finish job and pause**
 withdraws the idle signal and lets a job finish. Allow about two minutes for
 an idle worker to shut down, including a grace period for work already routed.
@@ -58,6 +58,35 @@ but closing the lid or losing connectivity can still interrupt a job.
 The host uses the signed-in `gh` identity for organization runner management and
 the organization Actions variable `MAC_RELAY_ONLINE_AT`. The guest gets a
 single-use registration over stdin. No host directories are shared.
+The dot in the menu bar shows the state:
+
+| Dot | Meaning |
+| --- | --- |
+| Green | Online and waiting for jobs |
+| Pulsing green | Running a job or starting a VM |
+| Pulsing yellow | Finishing a job, then pausing |
+| Yellow | Paused, or the Mac was asleep |
+| Red | Should be online but is not. Open the log. |
+
+### Watch it from other programs
+
+Anything that pulses the dot loads the Mac, which skews performance measurements. A Darwin
+notification says when that is the case, 1 for busy and 0 for idle:
+
+```sh
+notifyutil -g org.open-cli-collective.mac-relay.busy  # Read it now
+notifyutil -1 org.open-cli-collective.mac-relay.busy  # Wait for the next change
+```
+
+It says 0 when the app is not running. A job can start at any time, so check again after
+measuring, or pause the runner first. Each event, such as a job's steps and result, also goes to
+the macOS log:
+
+```sh
+log stream --predicate 'subsystem == "org.open-cli-collective.mac-relay"'
+log show --last 1h --predicate 'subsystem == "org.open-cli-collective.mac-relay"'
+```
+
 Logs are in `~/Library/Application Support/Mac Relay/relay.log`. Enabling the runner
 starts a new log and keeps the last five as `relay.1.log` (newest) to `relay.5.log`. Each line starts
 with the local time, such as `2026-12-22T05:29:32`. Each build step logs its start

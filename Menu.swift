@@ -1,4 +1,5 @@
 import AppKit
+import os
 import ServiceManagement
 import UserNotifications
 
@@ -16,6 +17,10 @@ final class RelayMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
     private var pausing = false
     private var quitting = false
     private var activity: NSObjectProtocol?
+    private var pulse: Timer?
+    // For other programs: log stream --predicate 'subsystem == "org.open-cli-collective.mac-relay"'
+    private let events = Logger(subsystem: "org.open-cli-collective.mac-relay", category: "events")
+    private var logged: UInt64 = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
@@ -36,6 +41,7 @@ final class RelayMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         }
         menu.delegate = self
         item.menu = menu
+        logged = (try? FileHandle(forReadingFrom: log).seekToEnd()) ?? 0
         show("Paused")
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
@@ -52,8 +58,17 @@ final class RelayMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         status.title = text
         item.button?.toolTip = "Mac Relay · " + text
         let building = text.hasPrefix("Building") || text.hasPrefix("Finishing")
-        let symbol = building ? "hammer.fill" : (worker == nil ? "pause.circle" : "desktopcomputer")
-        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Mac Relay")
+        // Color: takes jobs, paused, or should be on but is not. A pulse means heavy work,
+        // as in BUSY in relay.py.
+        let starting = ["Starting", "Preparing", "Connecting"].contains { text.hasPrefix($0) }
+        let failed = ["Runner stopped", "Could not start", "Retrying", "Reconnecting"].contains { text.hasPrefix($0) }
+        let paused = pausing || ["Paus", "Finishing", "Asleep", "Waiting"].contains { text.hasPrefix($0) }
+        let color: NSColor = failed ? .systemRed : (paused ? .systemYellow : .systemGreen)
+        let dot = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: "Mac Relay · " + text)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .regular).applying(.init(paletteColors: [color])))
+        dot?.isTemplate = false
+        item.button?.image = dot
+        setPulse(building || starting)
         if building && activity == nil {
             activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled],
                                                             reason: "Running macOS CI")
@@ -63,7 +78,38 @@ final class RelayMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         }
     }
 
+    private func setPulse(_ on: Bool) {
+        guard on != (pulse != nil) else { return }
+        pulse?.invalidate()
+        pulse = nil
+        item.button?.alphaValue = 1
+        guard on else { return }
+        let timer = Timer(timeInterval: 0.1, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                let phase = Date().timeIntervalSinceReferenceDate * .pi  // Two seconds a pulse.
+                self.item.button?.alphaValue = 0.65 + 0.35 * cos(phase)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pulse = timer
+    }
+
+    // Copy new lines of the log to the macOS log, which has its own times.
+    private func publishEvents() {
+        guard let file = try? FileHandle(forReadingFrom: log) else { return }
+        defer { try? file.close() }
+        guard (try? file.seek(toOffset: logged)) != nil, let data = try? file.readToEnd(),
+              let end = data.lastIndex(of: UInt8(ascii: "\n")) else { return }
+        let lines = data[...end]
+        logged += UInt64(lines.count)
+        for line in String(decoding: lines, as: UTF8.self).split(separator: "\n") {
+            let text = line.replacingOccurrences(of: "^[0-9-]{10}T[0-9:]{8} - ", with: "", options: .regularExpression)
+            events.notice("\(text, privacy: .public)")
+        }
+    }
+
     private func refresh() {
+        publishEvents()
         guard let process = worker else { return }
         if !process.isRunning {
             worker = nil
@@ -178,6 +224,7 @@ final class RelayMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
             try files.moveItem(at: log, to: old(1))
         }
         try Data().write(to: log)
+        logged = 0
     }
 
     // The setting can also be changed in System Settings.
