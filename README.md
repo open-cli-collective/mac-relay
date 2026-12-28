@@ -22,7 +22,8 @@ open -a "Mac Relay"
 `image.sh` builds `mac-relay-base` from the pinned upstream image and adds the
 tools jobs share, currently Chrome. It prepares a clone the way the runner does,
 renders a page in Chrome, then replaces the old image. A failed build leaves the old
-image in place. Run it again to refresh Chrome, even while the runner is on. A Mac can
+image in place. It also gives the VM a 100 GB disk, up from 50 GB. That uses space on your
+Mac only as a job fills it, until the VM is deleted. Run it again to refresh Chrome, even while the runner is on. A Mac can
 run two macOS VMs at once, so the build uses the second slot. To move to a
 newer upstream image, review it and update the digest in `image.sh`, or pass
 one as an argument to try it.

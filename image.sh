@@ -9,6 +9,8 @@ base=mac-relay-base
 next=mac-relay-base-next
 check=mac-relay-base-check
 old=mac-relay-base-old
+# Upstream ships 50 GB, over half of it used. Space is only taken as a job fills it.
+disk_gb=100
 
 exists() { grep -Fxq "$1" <<< "$(tart list --source local --quiet)"; }
 discard() {
@@ -39,10 +41,17 @@ trap cleanup EXIT
 
 echo "Building from $source"
 tart clone "$source" "$next"
+tart set "$next" --disk-size "$disk_gb"
 start "$next"
-tart exec -i "$next" /bin/bash -s <<'GUEST'
+tart exec -i "$next" /bin/bash -s "$disk_gb" <<'GUEST'
 set -euo pipefail
 export PATH="/opt/homebrew/bin:$PATH"
+# Tart's guest agent grows macOS into the larger disk soon after boot.
+size() { df -g /System/Volumes/Data | awk 'NR == 2 {print $2}'; }
+for _ in $(seq 60); do
+  if (($(size) >= $1 * 9 / 10)); then break; fi
+  sleep 1
+done
 brew install --cask google-chrome
 codesign --verify --deep -R='anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV"' "/Applications/Google Chrome.app"
 sync
@@ -55,8 +64,15 @@ echo "Testing a clone"
 tart clone "$next" "$check"
 start "$check"
 tart exec "$check" /bin/bash -c "$(cat "$here/guest.sh")" >/dev/null
-tart exec -i "$check" /bin/bash -s <<'GUEST'
+tart exec -i "$check" /bin/bash -s "$disk_gb" <<'GUEST'
 set -euo pipefail
+size=$(df -g /System/Volumes/Data | awk 'NR == 2 {print $2}')
+echo "Disk: ${size} GiB, $(df -g /System/Volumes/Data | awk 'NR == 2 {print $4}') GiB free"
+# df counts in GiB, and macOS reserves a little.
+if ((size < $1 * 9 / 10)); then
+  echo "macOS did not grow into the ${1} GB disk" >&2
+  exit 1
+fi
 cd "$(mktemp -d)"
 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version
 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless \
